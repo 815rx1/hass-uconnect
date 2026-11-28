@@ -15,7 +15,7 @@
             },
             "reauth_confirm": {
                 "title": "Reauthenticate Uconnect",
-                "description": "The Uconnect servers rejected the stored password for {username}. Enter the current password. Leave the PIN empty to keep the stored one.",
+                "description": "The Uconnect servers rejected the stored password for {username}. Enter the current password. Leave the PIN empty to keep the stored one. The rejected password is not tried again until you enter it here. Several failed logins in a row lock the account, the official app included. For another account or brand, remove this entry and add a new one.",
                 "data": {
                     "password": "Password",
                     "pin": "PIN"

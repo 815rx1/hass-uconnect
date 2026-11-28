@@ -210,3 +210,75 @@ def test_refresh_interval_label_names_the_longest_gap(language, longest):
 
     assert longest in label
     assert "5 min" in label.lower()
+
+
+def _store_rejection(hass_storage, entry) -> str:
+    from custom_components.uconnect.coordinator import (
+        CREDENTIALS_REJECTION_STORAGE_KEY,
+    )
+
+    hass_storage[CREDENTIALS_REJECTION_STORAGE_KEY] = {
+        "version": 1,
+        "minor_version": 1,
+        "key": CREDENTIALS_REJECTION_STORAGE_KEY,
+        "data": {entry.entry_id: {"credentials": "fp"}},
+    }
+    return CREDENTIALS_REJECTION_STORAGE_KEY
+
+
+async def test_reauth_with_same_password_clears_the_rejection(
+    hass, hass_storage, config_entry, mock_client
+):
+    """The same password entered again after an account lock was lifted:
+    the login worked, so the entry logs in with it again."""
+    from custom_components.uconnect.coordinator import (
+        CREDENTIALS_REJECTION_STORAGE_KEY,
+    )
+    from custom_components.uconnect.pyuconnect.api import pin_rejection_fingerprint
+
+    config_entry.add_to_hass(hass)
+    hass_storage[CREDENTIALS_REJECTION_STORAGE_KEY] = {
+        "version": 1,
+        "minor_version": 1,
+        "key": CREDENTIALS_REJECTION_STORAGE_KEY,
+        "data": {
+            config_entry.entry_id: {
+                "credentials": pin_rejection_fingerprint(
+                    config_entry.entry_id, "user@example.com"
+                    + chr(10)
+                    + "secret"
+                )
+            }
+        },
+    }
+    await hass.config_entries.async_setup(config_entry.entry_id)
+    await hass.async_block_till_done()
+    mock_client.refresh.assert_not_called()
+
+    result = await config_entry.start_reauth_flow(hass)
+    with patch(LOGIN):
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], {"password": "secret"}
+        )
+        await hass.async_block_till_done()
+
+    assert result["reason"] == "reauth_successful"
+    assert hass_storage[CREDENTIALS_REJECTION_STORAGE_KEY]["data"] == {}
+    # Set up again, and this time it logs in
+    assert config_entry.state is config_entries.ConfigEntryState.LOADED
+    assert mock_client.refresh.called
+
+
+async def test_failed_reauth_keeps_the_rejection(hass, hass_storage, config_entry):
+    config_entry.add_to_hass(hass)
+    key = _store_rejection(hass_storage, config_entry)
+    result = await config_entry.start_reauth_flow(hass)
+
+    with patch(LOGIN, side_effect=AuthenticationError("account login failed: x")):
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], {"password": "wrong"}
+        )
+        await hass.async_block_till_done()
+
+    assert result["errors"] == {"base": "invalid_auth"}
+    assert hass_storage[key]["data"] == {config_entry.entry_id: {"credentials": "fp"}}

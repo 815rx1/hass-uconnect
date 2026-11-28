@@ -508,3 +508,241 @@ def test_unload_waits_as_long_as_a_command_can_run():
     requests = 4 * sum(DEFAULT_TIMEOUT)
     longest = COMMAND_STATUS_TIMEOUT.total_seconds() + 5 + requests
     assert ACTIONS_UNLOAD_TIMEOUT >= longest
+
+
+async def _flush_stores(hass) -> None:
+    """Let delayed store writes run."""
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=1))
+    await hass.async_block_till_done()
+
+
+def _rejection_fingerprint(entry, password="secret") -> str:
+    from custom_components.uconnect.pyuconnect.api import pin_rejection_fingerprint
+
+    return pin_rejection_fingerprint(entry.entry_id, f"user@example.com\n{password}")
+
+
+async def test_rejected_login_is_kept_over_a_restart(
+    hass, hass_storage, config_entry, mock_client
+):
+    """Every failed login brings the account lock closer: a password the
+    backend rejected is not sent again after a restart or reload."""
+    from custom_components.uconnect.coordinator import (
+        CREDENTIALS_REJECTION_STORAGE_KEY,
+    )
+
+    mock_client.refresh.side_effect = AuthenticationError("account login failed: x")
+    config_entry.add_to_hass(hass)
+    await hass.config_entries.async_setup(config_entry.entry_id)
+    await hass.async_block_till_done()
+
+    assert config_entry.state is ConfigEntryState.SETUP_ERROR
+    await _flush_stores(hass)
+    assert hass_storage[CREDENTIALS_REJECTION_STORAGE_KEY]["data"] == {
+        config_entry.entry_id: {"credentials": _rejection_fingerprint(config_entry)}
+    }
+
+    # Set up again with the same password: no login, reauth asked for again
+    mock_client.refresh.reset_mock()
+    await hass.config_entries.async_reload(config_entry.entry_id)
+    await hass.async_block_till_done()
+
+    mock_client.refresh.assert_not_called()
+    assert config_entry.state is ConfigEntryState.SETUP_ERROR
+    assert "rejected before" in str(config_entry.reason)
+
+
+async def test_stored_rejection_blocks_login_after_restart(
+    hass, hass_storage, config_entry, mock_client
+):
+    from custom_components.uconnect.coordinator import (
+        CREDENTIALS_REJECTION_STORAGE_KEY,
+    )
+
+    hass_storage[CREDENTIALS_REJECTION_STORAGE_KEY] = {
+        "version": 1,
+        "minor_version": 1,
+        "key": CREDENTIALS_REJECTION_STORAGE_KEY,
+        "data": {
+            config_entry.entry_id: {"credentials": _rejection_fingerprint(config_entry)}
+        },
+    }
+    config_entry.add_to_hass(hass)
+    await hass.config_entries.async_setup(config_entry.entry_id)
+    await hass.async_block_till_done()
+
+    mock_client.refresh.assert_not_called()
+    assert config_entry.state is ConfigEntryState.SETUP_ERROR
+
+
+async def test_new_password_is_tried_and_clears_the_rejection(
+    hass, hass_storage, config_entry, mock_client
+):
+    from custom_components.uconnect.coordinator import (
+        CREDENTIALS_REJECTION_STORAGE_KEY,
+    )
+
+    # Rejected was an older password, the one set now differs
+    hass_storage[CREDENTIALS_REJECTION_STORAGE_KEY] = {
+        "version": 1,
+        "minor_version": 1,
+        "key": CREDENTIALS_REJECTION_STORAGE_KEY,
+        "data": {
+            config_entry.entry_id: {
+                "credentials": _rejection_fingerprint(config_entry, "old")
+            }
+        },
+    }
+    config_entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(config_entry.entry_id)
+    await hass.async_block_till_done()
+
+    assert config_entry.state is ConfigEntryState.LOADED
+    assert mock_client.refresh.called
+    await _flush_stores(hass)
+    assert hass_storage[CREDENTIALS_REJECTION_STORAGE_KEY]["data"] == {}
+
+
+async def test_login_rejected_while_running_is_stored(
+    hass, hass_storage, setup_integration, mock_client
+):
+    from custom_components.uconnect.coordinator import (
+        CREDENTIALS_REJECTION_STORAGE_KEY,
+    )
+
+    coordinator = setup_integration.runtime_data
+    mock_client.refresh.side_effect = AuthenticationError("account login failed: x")
+    await coordinator.async_refresh()
+    await hass.async_block_till_done()
+
+    assert coordinator.auth_failed
+    await _flush_stores(hass)
+    assert hass_storage[CREDENTIALS_REJECTION_STORAGE_KEY]["data"] == {
+        setup_integration.entry_id: {
+            "credentials": _rejection_fingerprint(setup_integration)
+        }
+    }
+
+
+async def test_rejection_is_stored_for_the_credentials_in_use(
+    hass, hass_storage, setup_integration, mock_client
+):
+    """A reauth puts the new password into the entry while the old
+    coordinator still runs: a rejection it meets then is the old one's."""
+    from custom_components.uconnect.coordinator import (
+        CREDENTIALS_REJECTION_STORAGE_KEY,
+    )
+
+    coordinator = setup_integration.runtime_data
+    hass.config_entries.async_update_entry(
+        setup_integration, data={**setup_integration.data, "password": "new"}
+    )
+    mock_client.refresh.side_effect = AuthenticationError("account login failed: x")
+    await coordinator.async_refresh()
+    await hass.async_block_till_done()
+
+    await _flush_stores(hass)
+    assert hass_storage[CREDENTIALS_REJECTION_STORAGE_KEY]["data"] == {
+        setup_integration.entry_id: {
+            "credentials": _rejection_fingerprint(setup_integration, "secret")
+        }
+    }
+
+
+async def test_only_the_first_rejection_is_stored(
+    hass, hass_storage, setup_integration, mock_client
+):
+    from custom_components.uconnect.coordinator import (
+        CREDENTIALS_REJECTION_STORAGE_KEY,
+    )
+
+    coordinator = setup_integration.runtime_data
+    coordinator._note_credentials_rejected()
+    await _flush_stores(hass)
+    hass_storage.pop(CREDENTIALS_REJECTION_STORAGE_KEY)
+    coordinator._note_credentials_rejected()
+    await _flush_stores(hass)
+
+    assert CREDENTIALS_REJECTION_STORAGE_KEY not in hass_storage
+
+
+async def test_no_poll_after_a_command_met_the_rejection(
+    hass, setup_integration, mock_client
+):
+    coordinator = setup_integration.runtime_data
+    coordinator._note_credentials_rejected()
+    mock_client.refresh.reset_mock()
+
+    await coordinator.async_refresh()
+    await hass.async_block_till_done()
+
+    mock_client.refresh.assert_not_called()
+
+
+async def test_poll_does_not_clear_a_rejection_met_meanwhile(
+    hass, hass_storage, setup_integration, mock_client
+):
+    from custom_components.uconnect.coordinator import (
+        CREDENTIALS_REJECTION_STORAGE_KEY,
+    )
+
+    coordinator = setup_integration.runtime_data
+    # A command met the rejection and stored it while the poll ran
+    coordinator._note_credentials_rejected()
+    coordinator.auth_failed = False
+
+    def refresh_while_a_command_is_rejected():
+        coordinator.auth_failed = True
+
+    mock_client.refresh.side_effect = refresh_while_a_command_is_rejected
+    await coordinator.async_refresh()
+    await hass.async_block_till_done()
+
+    assert coordinator.auth_failed
+    await _flush_stores(hass)
+    assert hass_storage[CREDENTIALS_REJECTION_STORAGE_KEY]["data"] == {
+        setup_integration.entry_id: {
+            "credentials": _rejection_fingerprint(setup_integration)
+        }
+    }
+
+
+async def test_rejection_met_by_a_call_that_swallows_it_is_stored(
+    hass, hass_storage, setup_integration, mock_client
+):
+    """E.g. the health report, whose errors are only logged: the client's
+    own refusal to log in again is what counts."""
+    from custom_components.uconnect.coordinator import (
+        CREDENTIALS_REJECTION_STORAGE_KEY,
+    )
+
+    coordinator = setup_integration.runtime_data
+    mock_client.api.credentials_rejected = True
+    await coordinator.async_run(lambda: None)
+
+    assert coordinator.auth_failed
+    await _flush_stores(hass)
+    assert hass_storage[CREDENTIALS_REJECTION_STORAGE_KEY]["data"] == {
+        setup_integration.entry_id: {
+            "credentials": _rejection_fingerprint(setup_integration)
+        }
+    }
+
+
+async def test_rejection_met_while_forgetting_stays_stored(
+    hass, hass_storage, setup_integration, mock_client
+):
+    from custom_components.uconnect.coordinator import (
+        CREDENTIALS_REJECTION_STORAGE_KEY,
+    )
+
+    coordinator = setup_integration.runtime_data
+    coordinator._note_credentials_rejected()
+    await coordinator._async_forget_credentials_rejection()
+
+    await _flush_stores(hass)
+    assert hass_storage[CREDENTIALS_REJECTION_STORAGE_KEY]["data"] == {
+        setup_integration.entry_id: {
+            "credentials": _rejection_fingerprint(setup_integration)
+        }
+    }

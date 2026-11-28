@@ -107,6 +107,11 @@ CONFIRMED_STATES_SAVE_DELAY = 10
 # every wrong attempt brings the PIN lock closer, also for the official app
 PIN_REJECTION_STORAGE_KEY = f"{DOMAIN}.pin_rejection"
 
+# Credentials the backend rejected, per entry, so a restart or reload does not
+# log in with them again before they are entered anew: every failed login
+# brings the account lock closer, which locks out the official app too
+CREDENTIALS_REJECTION_STORAGE_KEY = f"{DOMAIN}.credentials_rejection"
+
 # The switch-off of each vehicle its location was last asked for after, so a
 # restart does not ask again, see _async_request_location
 LOCATION_REQUEST_STORAGE_KEY = f"{DOMAIN}.location_request"
@@ -320,6 +325,19 @@ class UconnectDataUpdateCoordinator(DataUpdateCoordinator):
         self._confirmed_states = VehicleStore.shared(hass, CONFIRMED_STATES_STORAGE_KEY)
         self._last_charge = VehicleStore.shared(hass, LAST_CHARGE_STORAGE_KEY)
         self._pin_rejection = VehicleStore.shared(hass, PIN_REJECTION_STORAGE_KEY)
+        self._credentials_rejection = VehicleStore.shared(
+            hass, CREDENTIALS_REJECTION_STORAGE_KEY
+        )
+        # Whether a rejection of this entry's credentials is stored
+        self._credentials_rejection_stored = False
+        # The credentials the client logs in with. A reauth puts new ones
+        # into the entry before this coordinator is gone, and a rejection it
+        # still meets must not be stored for those.
+        self._credentials = pin_rejection_fingerprint(
+            config_entry.entry_id,
+            f"{config_entry.data.get(CONF_USERNAME)}\n"
+            f"{config_entry.data.get(CONF_PASSWORD)}",
+        )
         self._location_requests = VehicleStore.shared(
             hass, LOCATION_REQUEST_STORAGE_KEY
         )
@@ -488,6 +506,10 @@ class UconnectDataUpdateCoordinator(DataUpdateCoordinator):
         finally:
             api.bypass_login_backoff = False
             api.setting_up = False
+            # Also met by a call that swallows the error, e.g. the health
+            # report, or by one whose caller was cancelled
+            if api.credentials_rejected is True:
+                self._note_credentials_rejected()
 
     async def _async_update_data(self):
         """Update data via library. Called by update_coordinator periodically."""
@@ -512,6 +534,9 @@ class UconnectDataUpdateCoordinator(DataUpdateCoordinator):
         return self._scan_interval
 
     async def _async_poll(self, light: bool):
+        # After a rejection, e.g. met by a command, nothing more is sent
+        if self.auth_failed:
+            raise ConfigEntryAuthFailed("The credentials were rejected")
         try:
             await self.async_run(
                 self.client.refresh,
@@ -519,7 +544,7 @@ class UconnectDataUpdateCoordinator(DataUpdateCoordinator):
             )
         except Exception as err:
             if is_auth_error(err):
-                self.auth_failed = True
+                self._note_credentials_rejected()
                 raise ConfigEntryAuthFailed(f"Credentials rejected: {err}") from err
 
             self.consecutive_failures += 1
@@ -555,6 +580,9 @@ class UconnectDataUpdateCoordinator(DataUpdateCoordinator):
 
             self.consecutive_failures = 0
             self.last_successful_update = dt_util.utcnow()
+            # Not if a command met the rejection while the poll ran
+            if self._credentials_rejection_stored and not self.auth_failed:
+                await self._async_forget_credentials_rejection()
             self._fire_placeholder_events()
             self._save_vehicle_stores()
             self._follow_switch_offs()
@@ -686,7 +714,7 @@ class UconnectDataUpdateCoordinator(DataUpdateCoordinator):
                     return
                 except Exception as err:
                     if is_auth_error(err):
-                        self.auth_failed = True
+                        self._note_credentials_rejected()
                     if _refused_before_queued(err):
                         guard.forget(vin, record)
                     _LOGGER.info("Location request of %s failed: %s", vin, err)
@@ -903,7 +931,7 @@ class UconnectDataUpdateCoordinator(DataUpdateCoordinator):
                     raise HomeAssistantError(f"{what} failed: {err}") from err
                 except Exception as err:
                     if is_auth_error(err):
-                        self.auth_failed = True
+                        self._note_credentials_rejected()
                     raise UconnectRequestError(f"{what} failed: {err}") from err
 
                 if schedules is None:
@@ -927,7 +955,7 @@ class UconnectDataUpdateCoordinator(DataUpdateCoordinator):
                     # As for any other command: rejected credentials stop further
                     # attempts, and a write refused outright never woke the car
                     if is_auth_error(err):
-                        self.auth_failed = True
+                        self._note_credentials_rejected()
                     if _refused_before_queued(err):
                         async_get_wake_guard(self.hass).forget(vin, record)
                     elif not self.auth_failed:
@@ -1089,7 +1117,7 @@ class UconnectDataUpdateCoordinator(DataUpdateCoordinator):
                 raise PinRejected(self.client.api.pin_locked) from err
             except Exception as err:
                 if is_auth_error(err):
-                    self.auth_failed = True
+                    self._note_credentials_rejected()
                 # Refused by the cloud before it was queued, e.g. a deep refresh
                 # of a 500e that is not plugged in, or stopped at the PIN
                 # authentication: it never reached the vehicle, so it holds back
@@ -1150,6 +1178,57 @@ class UconnectDataUpdateCoordinator(DataUpdateCoordinator):
     async def async_restore_last_charges(self) -> None:
         """Take back the last real state of charge from before the restart."""
         self.client.restore_last_charges(await self._last_charge.async_load())
+
+    async def async_check_credentials_rejection(self) -> None:
+        """Ask for new credentials, without logging in, if the ones set now
+        were rejected before, e.g. before a restart or reload."""
+        stored = (await self._credentials_rejection.async_load()).get(
+            self.config_entry.entry_id
+        )
+        if not isinstance(stored, dict):
+            return
+        self._credentials_rejection_stored = True
+        if stored.get("credentials") == self._credentials:
+            self.auth_failed = True
+            raise ConfigEntryAuthFailed(
+                "The credentials were rejected before, not trying them again"
+            )
+
+    @callback
+    def _note_credentials_rejected(self) -> None:
+        """Stop sending anything and keep the rejection over a restart.
+
+        Only the first rejection is stored: the client refuses to log in
+        again after it, and what it raises then says nothing new. It may
+        come from this coordinator still running after a reauth.
+
+        Written without waiting, so a caller cancelled meanwhile cannot skip
+        it; Home Assistant writes what is pending when it stops.
+        """
+        if self.auth_failed:
+            return
+        self.auth_failed = True
+        self._store_credentials_rejection()
+
+    @callback
+    def _store_credentials_rejection(self) -> None:
+        entry_id = self.config_entry.entry_id
+        try:
+            # Loaded at setup, see async_check_credentials_rejection
+            self._credentials_rejection.update(
+                [entry_id], {entry_id: {"credentials": self._credentials}}
+            )
+            self._credentials_rejection.async_delay_save(0)
+            self._credentials_rejection_stored = True
+        except Exception as err:
+            _LOGGER.debug("Unable to save the credentials rejection: %s", err)
+
+    async def _async_forget_credentials_rejection(self) -> None:
+        await async_forget_credentials_rejection(self.hass, self.config_entry)
+        self._credentials_rejection_stored = False
+        # A command may have met a rejection while it was forgotten
+        if self.auth_failed:
+            self._store_credentials_rejection()
 
     async def async_restore_pin_rejection(self) -> None:
         """Take back a stored rejection of the PIN set now, e.g. from before
@@ -1288,6 +1367,20 @@ async def async_retry_pin(hass: HomeAssistant, entry: ConfigEntry, pin: str) -> 
         rejections = [r for r in rejections if r["pin"] != fingerprint]
         store.update([entry.entry_id], _pin_rejection_entries(entry.entry_id, rejections))
         await store.async_save()
+
+
+async def async_forget_credentials_rejection(
+    hass: HomeAssistant, entry: ConfigEntry
+) -> None:
+    """Let the credentials of the entry be tried again, e.g. once a login
+    with them worked or after an account lock was lifted."""
+    store = VehicleStore.shared(hass, CREDENTIALS_REJECTION_STORAGE_KEY)
+    try:
+        if entry.entry_id in await store.async_load():
+            store.update([entry.entry_id], {})
+            await store.async_save()
+    except Exception as err:
+        _LOGGER.debug("Unable to forget the credentials rejection: %s", err)
 
 
 def _stored_pin_rejections(stored: Any) -> list[dict[str, Any]]:

@@ -517,6 +517,11 @@ class API:
         _forget_rejected_pin(self._account, self.pin)
         _PIN_UNPROVEN.discard(self._account)
 
+    @property
+    def credentials_rejected(self) -> bool:
+        """Whether a login was rejected, after which none is tried again"""
+        return self._credentials_rejected is not None
+
     def pin_rejection_fingerprint(self, salt: str) -> str:
         """Identifies the PIN set now without revealing it, to keep a
         rejection over a restart."""

@@ -15,7 +15,7 @@
             },
             "reauth_confirm": {
                 "title": "Uconnect erneut anmelden",
-                "description": "Die Uconnect-Server haben das gespeicherte Passwort für {username} abgelehnt. Gib das aktuelle Passwort ein. Lässt du die PIN leer, bleibt die gespeicherte erhalten.",
+                "description": "Die Uconnect-Server haben das gespeicherte Passwort für {username} abgelehnt. Gib das aktuelle Passwort ein. Lässt du die PIN leer, bleibt die gespeicherte erhalten. Das abgelehnte Passwort wird erst wieder versucht, wenn du es hier eingibst. Mehrere fehlgeschlagene Anmeldungen hintereinander sperren das Konto, auch für die offizielle App. Für ein anderes Konto oder eine andere Marke entferne diesen Eintrag und lege einen neuen an.",
                 "data": {
                     "password": "Passwort",
                     "pin": "PIN"

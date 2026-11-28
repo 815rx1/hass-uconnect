@@ -42,7 +42,11 @@ from .const import (
     DEFAULT_PIN,
     DOMAIN,
 )
-from .coordinator import async_retry_pin, is_auth_error
+from .coordinator import (
+    async_forget_credentials_rejection,
+    async_retry_pin,
+    is_auth_error,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -237,7 +241,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 _LOGGER.exception("Unexpected exception")
                 errors["base"] = "unknown"
             else:
-                return self._async_update_reload_and_abort(
+                return await self._async_update_reload_and_abort(
                     entry, data, _options_with_pin(entry, user_input)
                 )
 
@@ -280,7 +284,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 _LOGGER.exception("Unexpected exception")
                 errors["base"] = "unknown"
             else:
-                return self._async_update_reload_and_abort(
+                return await self._async_update_reload_and_abort(
                     entry, data, _options_with_pin(entry, user_input)
                 )
 
@@ -298,7 +302,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             errors=errors,
         )
 
-    def _async_update_reload_and_abort(
+    async def _async_update_reload_and_abort(
         self, entry: ConfigEntry, data: dict[str, Any], options: dict[str, Any]
     ) -> ConfigFlowResult:
         """Store the new login, reload the entry and finish.
@@ -309,6 +313,9 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         listener, and is meant to stop reloading those in 2026.12, which would
         leave the rejected login in place.
         """
+        # The login just worked: a rejection stored for the entry no longer
+        # holds, also for the same password entered again after a lock
+        await async_forget_credentials_rejection(self.hass, entry)
         self.hass.config_entries.async_update_entry(entry, data=data, options=options)
         self.hass.config_entries.async_schedule_reload(entry.entry_id)
         return self.async_abort(
