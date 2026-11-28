@@ -456,6 +456,11 @@ async def test_action_goes_to_an_account_that_can_send(
     other.runtime_data.async_command.assert_not_called()
 
 
+
+@pytest.mark.skipif(
+    not hasattr(ConfigEntryState, "UNLOAD_IN_PROGRESS"),
+    reason="Home Assistant before 2025.x has no unloading state",
+)
 async def test_securing_action_goes_out_while_an_unload_waits(
     hass, config_entry, mock_client
 ):

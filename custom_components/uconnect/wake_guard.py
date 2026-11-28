@@ -265,9 +265,11 @@ class _HistoryStore(Store[dict[str, Any]]):
 
     write_failed = False
 
-    async def _async_write_data(self, data: dict) -> None:
+    # The arguments of the method overridden differ between Home Assistant
+    # versions (2024.12 also passes the path), so they are passed on as given
+    async def _async_write_data(self, *args: Any, **kwargs: Any) -> None:
         try:
-            await super()._async_write_data(data)
+            await super()._async_write_data(*args, **kwargs)
         except Exception:
             self.write_failed = True
             raise

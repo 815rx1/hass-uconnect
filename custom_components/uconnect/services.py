@@ -122,6 +122,10 @@ SERVICES_COMMANDS: dict[str, Command] = {
     SERVICE_REFRESH_LOCATION: COMMAND_REFRESH_LOCATION,
 }
 
+# Home Assistant 2024.12 has no such state yet: an entry unloading is then
+# not told apart, and a securing action waits for it like any other
+_UNLOAD_IN_PROGRESS = getattr(ConfigEntryState, "UNLOAD_IN_PROGRESS", None)
+
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -273,7 +277,7 @@ def _resolve_target(
         if entry.state is ConfigEntryState.LOADED
         or (
             securing
-            and entry.state is ConfigEntryState.UNLOAD_IN_PROGRESS
+            and entry.state is _UNLOAD_IN_PROGRESS
             and getattr(entry, "runtime_data", None) is not None
         )
     ]

@@ -316,6 +316,9 @@ def run_card(tmp_path, script: str, entities: dict | None = None):
             "--headless",
             "--disable-gpu",
             "--no-first-run",
+            # The sandbox needs user namespaces, which Ubuntu 24.04 (the CI
+            # runners) restricts; the page is a local test file
+            "--no-sandbox",
             f"--user-data-dir={tmp_path / 'profile'}",
             "--virtual-time-budget=5000",
             "--dump-dom",
@@ -325,7 +328,9 @@ def run_card(tmp_path, script: str, entities: dict | None = None):
         text=True,
         encoding="utf-8",
         timeout=60,
-    ).stdout
+    )
+    dom, stderr = dom.stdout, dom.stderr
+    assert '<pre id="out">' in dom, f"no result from {browser}: {stderr[-2000:]}"
     start = dom.index('<pre id="out">') + len('<pre id="out">')
     result = json.loads(html.unescape(dom[start : dom.index("</pre>", start)]))
     assert not (isinstance(result, dict) and "error" in result), result
