@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 from .pyuconnect.client import Vehicle
 
 from homeassistant.components.device_tracker import SourceType, TrackerEntity
@@ -59,3 +61,24 @@ class UconnectTracker(TrackerEntity, UconnectEntity):
     @property
     def source_type(self):
         return SourceType.GPS
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any] | None:
+        """Whether the cloud only estimated the position, and its altitude.
+
+        An estimated position can be far off, so an automation acting on a
+        zone, e.g. locking at home, can leave it out. Not given as a location
+        accuracy: Home Assistant counts a less accurate position as inside
+        any zone it overlaps, which would make a zone more likely, not less.
+        """
+        location = self.vehicle.location
+        if location is None:
+            return None
+        altitude = location.altitude
+        # An estimated position comes with altitude 0, which is no altitude
+        if location.is_approximate and altitude == 0:
+            altitude = None
+        return {
+            "location_approximate": location.is_approximate,
+            "altitude": altitude,
+        }

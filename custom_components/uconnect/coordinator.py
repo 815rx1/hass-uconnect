@@ -65,6 +65,7 @@ from .const import (
     MAX_CONSECUTIVE_FAILURES,
     MIN_CHARGING_REFRESH_INTERVAL,
     SLOW_EXTRA_DATA_INTERVAL,
+    SVLA_INTERVAL,
     SWITCH_OFF_LOCATION_MARGIN,
     SWITCH_OFF_LOCATION_WINDOW,
     SWITCH_OFF_POLL_DELAYS,
@@ -295,6 +296,8 @@ class UconnectDataUpdateCoordinator(DataUpdateCoordinator):
         # When the health report and maintenance history were last asked
         # for, per vehicle, whether that worked or not
         self._last_slow_attempt: dict[str, datetime] = {}
+        # And the stolen vehicle status
+        self._last_svla_attempt: dict[str, datetime] = {}
         # When the extra data was last fetched, see _async_poll
         self._last_extra_data: datetime | None = None
         # The interval set in the options, polls are closer while driving
@@ -829,7 +832,8 @@ class UconnectDataUpdateCoordinator(DataUpdateCoordinator):
         """Fetch extra data (VHR, maintenance, schedules, SVLA) for all vehicles.
 
         The health report and the maintenance history change at most daily,
-        so they are fetched on a slow interval instead of on every poll. That
+        so they are fetched on a slow interval instead of on every poll, the
+        stolen vehicle status hourly. That
         halves the requests per poll and lowers the risk of rate limiting.
         These are reads of what the cloud holds, none of them wakes a vehicle.
         """
@@ -877,14 +881,20 @@ class UconnectDataUpdateCoordinator(DataUpdateCoordinator):
                         "Charge schedules not available for %s: %s", vin, err
                     )
 
+            last = self._last_svla_attempt.get(vin)
+            if last is not None and now - last < SVLA_INTERVAL:
+                continue
+            self._last_svla_attempt[vin] = now
             try:
                 self.svla_data[vin] = await self.async_run(
                     self.client.get_stolen_vehicle_status, vin
                 )
             except Exception as err:
                 # Unknown then: an old "not stolen" would go on showing as
-                # current for as long as the reads fail
+                # current for as long as the reads fail. Asked again at the
+                # next poll rather than in an hour.
                 self.svla_data.pop(vin, None)
+                self._last_svla_attempt.pop(vin, None)
                 _LOGGER.debug(
                     "Stolen vehicle status not available for %s: %s", vin, err
                 )

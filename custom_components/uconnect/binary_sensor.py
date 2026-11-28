@@ -218,6 +218,15 @@ async def async_setup_entry(
         ):
             entities.append(UconnectStolenVehicleSensor(coordinator, vehicle))
 
+        for key, sensor_class in (
+            ("vhr_warning", UconnectVhrWarningSensor),
+            ("vhr_service_needed", UconnectVhrServiceSensor),
+        ):
+            if vehicle.vin in coordinator.vhr_data or was_added(
+                hass, "binary_sensor", vehicle.vin, key
+            ):
+                entities.append(sensor_class(coordinator, vehicle))
+
     async_add_entities(entities)
 
 
@@ -325,3 +334,122 @@ class UconnectStolenVehicleSensor(BinarySensorEntity, UconnectEntity):
             }
 
         return None
+
+
+# The warning lamps of the health report: a value above 0 means the lamp is
+# on. Status values whose meaning is not known, e.g. the high voltage
+# contactor, are left out, as they need not be 0 in normal use, and so is
+# the reduced power mode, normal with a nearly empty or cold battery.
+VHR_WARNING_LAMPS: Final[tuple[str, ...]] = (
+    "ABSIndLampStatus",
+    "airbagIndLamp",
+    "brakeFluid",
+    "milLampStat",
+    "MIL_OnRq_BPCM",
+    "HEV_LMP_RQ",
+    "TPMServiceWarningStatus",
+    "CHRGSystemFail",
+)
+
+
+def _vhr_number(value: Any) -> float | None:
+    """A health report value, sent as text like "0.0", "null" or "N/A"."""
+    if isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if number == number else None  # Not NaN
+
+
+def _vhr_items(coordinator: UconnectDataUpdateCoordinator, vin: str):
+    """The report time and the items of the health report, by key."""
+    data = coordinator.vhr_data.get(vin)
+    report_card = data.get("reportCard") if isinstance(data, dict) else None
+    if not isinstance(report_card, dict):
+        return None, {}
+    items: dict[str, Any] = {}
+    for category in report_card.get("items") or []:
+        if not isinstance(category, dict):
+            continue
+        items[category.get("itemKey")] = category.get("value")
+        for item in category.get("items") or []:
+            if isinstance(item, dict):
+                items[item.get("itemKey")] = item.get("value")
+    ts = report_card.get("timestamp")
+    reported = (
+        datetime.fromtimestamp(ts / 1000).astimezone()
+        if isinstance(ts, int | float) and not isinstance(ts, bool)
+        else None
+    )
+    return reported, items
+
+
+class UconnectVhrWarningSensor(BinarySensorEntity, UconnectEntity):
+    """On while the last health report shows a warning lamp on."""
+
+    def __init__(
+        self, coordinator: UconnectDataUpdateCoordinator, vehicle: Vehicle
+    ) -> None:
+        super().__init__(coordinator, vehicle)
+        self._attr_unique_id = f"{DOMAIN}_{vehicle.vin}_vhr_warning"
+        self._attr_name = (
+            f"{vehicle.make} {vehicle.nickname or vehicle.model} Vehicle Warning"
+        )
+        self._attr_device_class = BinarySensorDeviceClass.PROBLEM
+        self._attr_icon = "mdi:car-light-alert"
+
+    def _lamps(self) -> dict[str, float]:
+        _, items = _vhr_items(self.coordinator, self._vin)
+        lamps = {}
+        for key in VHR_WARNING_LAMPS:
+            if (value := _vhr_number(items.get(key))) is not None:
+                lamps[key] = value
+        return lamps
+
+    @property
+    def is_on(self) -> bool | None:
+        lamps = self._lamps()
+        # None of them reported: unknown rather than "no warning"
+        if not lamps:
+            return None
+        return any(value > 0 for value in lamps.values())
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any] | None:
+        reported, _ = _vhr_items(self.coordinator, self._vin)
+        lamps = self._lamps()
+        _, items = _vhr_items(self.coordinator, self._vin)
+        turtle = _vhr_number(items.get("TurtleModeSts"))
+        return {
+            "warnings": [key for key, value in lamps.items() if value > 0],
+            "reduced_power": None if turtle is None else turtle > 0,
+            "report_time": reported,
+        }
+
+
+class UconnectVhrServiceSensor(BinarySensorEntity, UconnectEntity):
+    """On while the last health report says a service is needed."""
+
+    def __init__(
+        self, coordinator: UconnectDataUpdateCoordinator, vehicle: Vehicle
+    ) -> None:
+        super().__init__(coordinator, vehicle)
+        self._attr_unique_id = f"{DOMAIN}_{vehicle.vin}_vhr_service_needed"
+        self._attr_name = (
+            f"{vehicle.make} {vehicle.nickname or vehicle.model} Service Needed"
+        )
+        self._attr_device_class = BinarySensorDeviceClass.PROBLEM
+        self._attr_icon = "mdi:car-wrench"
+
+    @property
+    def is_on(self) -> bool | None:
+        _, items = _vhr_items(self.coordinator, self._vin)
+        value = _vhr_number(items.get("isServiceNeeded"))
+        return None if value is None else value > 0
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any] | None:
+        reported, _ = _vhr_items(self.coordinator, self._vin)
+        return {"report_time": reported}

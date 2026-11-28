@@ -72,6 +72,10 @@ MAX_CONSECUTIVE_FAILURES: int = 3
 # How often the health report and maintenance history are fetched
 SLOW_EXTRA_DATA_INTERVAL: timedelta = timedelta(hours=6)
 
+# How often the stolen vehicle status is fetched. It only changes once the
+# vehicle is reported stolen, so not on every poll.
+SVLA_INTERVAL: timedelta = timedelta(hours=1)
+
 # While the vehicle is on it is polled this often, unless the interval set is
 # shorter. Once it is switched off it is polled again after each of these
 # delays: the upload with the switch-off and the position mostly comes minutes

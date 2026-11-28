@@ -754,3 +754,13 @@ def test_changed_pin_drops_pin_token():
     assert api._pin_token is not None
     api.set_pin("9999")
     assert api._pin_token is None
+
+
+@pytest.mark.parametrize("key", ["HVBatSOH", "hvbatSOH", "hVBatSOH"])
+def test_battery_soh_read_in_every_spelling(key):
+    status = load_fixture("status_500e.json")
+    status["vehicleInfo"].pop("hVBatSOH", None)
+    status["vehicleInfo"][key] = 91
+    client = make_client([status])
+    client.refresh()
+    assert client.vehicles[VIN].battery_soh == 91

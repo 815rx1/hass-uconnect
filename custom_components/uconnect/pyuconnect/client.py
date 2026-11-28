@@ -597,7 +597,12 @@ def _update_vehicle(
     v.trip_b_distance = sg_num(trips, "TripB", "totalDistance", "value")
     v.trip_b_distance_unit = sg(trips, "TripB", "totalDistance", "unit")
 
-    v.battery_soh = sg_num(vi, "hVBatSOH")
+    # The 500e sends HVBatSOH and hvbatSOH, the original library read hVBatSOH
+    v.battery_soh = None
+    for key in ("HVBatSOH", "hvbatSOH", "hVBatSOH"):
+        if (soh := sg_num(vi, key)) is not None:
+            v.battery_soh = soh
+            break
 
     v.timestamp_info = _ms_timestamp(sg(p, "timestamp"))
     v.timestamp_vehicle_info = _ms_timestamp(sg(vi, "timestamp"))

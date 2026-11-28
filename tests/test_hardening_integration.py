@@ -1158,6 +1158,8 @@ async def test_stolen_vehicle_status_reads_flags(hass, config_entry, mock_client
     coordinator = config_entry.runtime_data
 
     async def state():
+        # Fetched hourly, see test_stolen_vehicle_status_is_fetched_hourly
+        coordinator._last_svla_attempt.clear()
         await coordinator.async_refresh()
         await hass.async_block_till_done()
         return hass.states.get(svla)
@@ -1219,3 +1221,145 @@ async def test_entry_of_an_unknown_brand_says_why(hass, mock_client):
     assert entry.error_reason_translation_key == "unsupported_brand"
     # Kept for a version that knows the brand
     assert entry.data["brand_region"] == 19
+
+
+async def test_stolen_vehicle_status_is_fetched_hourly(
+    hass, freezer, setup_integration, mock_client
+):
+    """It only changes once the vehicle is reported stolen: 24 reads a day
+    instead of one on every poll."""
+    coordinator = setup_integration.runtime_data
+    calls = mock_client.get_stolen_vehicle_status.call_count
+    assert calls >= 1
+
+    await coordinator.async_refresh()
+    await hass.async_block_till_done()
+    assert mock_client.get_stolen_vehicle_status.call_count == calls
+
+    freezer.tick(timedelta(minutes=61))
+    await coordinator.async_refresh()
+    await hass.async_block_till_done()
+    assert mock_client.get_stolen_vehicle_status.call_count == calls + 1
+
+    # A failed read is asked again at the next poll
+    mock_client.get_stolen_vehicle_status.side_effect = Exception("HTTP 500")
+    freezer.tick(timedelta(minutes=61))
+    await coordinator.async_refresh()
+    await hass.async_block_till_done()
+    mock_client.get_stolen_vehicle_status.side_effect = None
+    await coordinator.async_refresh()
+    await hass.async_block_till_done()
+    assert mock_client.get_stolen_vehicle_status.call_count == calls + 3
+
+
+def _vhr(lamps: dict, service="0.0") -> dict:
+    return {
+        "reportCard": {
+            "timestamp": 1795781531735,
+            "items": [
+                {"itemKey": "isServiceNeeded", "value": service},
+                {
+                    "itemKey": "vehicleStatus",
+                    "items": [{"itemKey": k, "value": v} for k, v in lamps.items()],
+                },
+            ],
+        }
+    }
+
+
+async def test_health_report_warning_and_service_sensors(
+    hass, config_entry, mock_client
+):
+    from homeassistant.helpers import entity_registry as er
+
+    mock_client.get_vehicle_health_report.return_value = _vhr(
+        {
+            "ABSIndLampStatus": "0.0",
+            "airbagIndLamp": "0.0",
+            "milLampStat": "null",
+            # Not a warning lamp, need not be 0 in normal use
+            "HVBatCntctrStat": "1.0",
+        }
+    )
+    config_entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(config_entry.entry_id)
+    await hass.async_block_till_done()
+
+    registry = er.async_get(hass)
+    warning = registry.async_get_entity_id(
+        "binary_sensor", DOMAIN, f"{DOMAIN}_{VIN}_vhr_warning"
+    )
+    service = registry.async_get_entity_id(
+        "binary_sensor", DOMAIN, f"{DOMAIN}_{VIN}_vhr_service_needed"
+    )
+    assert hass.states.get(warning).state == "off"
+    assert hass.states.get(warning).attributes["warnings"] == []
+    assert hass.states.get(service).state == "off"
+
+    coordinator = config_entry.runtime_data
+    coordinator.vhr_data[VIN] = _vhr(
+        {"ABSIndLampStatus": "0.0", "TurtleModeSts": "1.0"}, service="1.0"
+    )
+    coordinator.async_update_listeners()
+    await hass.async_block_till_done()
+    # The reduced power mode alone is no warning
+    assert hass.states.get(warning).state == "off"
+    assert hass.states.get(warning).attributes["reduced_power"] is True
+    assert hass.states.get(service).state == "on"
+
+    coordinator.vhr_data[VIN] = _vhr({"ABSIndLampStatus": "1.0"})
+    coordinator.async_update_listeners()
+    await hass.async_block_till_done()
+    assert hass.states.get(warning).state == "on"
+    assert hass.states.get(warning).attributes["warnings"] == ["ABSIndLampStatus"]
+
+    # Nothing reported: unknown, not "no warning"
+    coordinator.vhr_data[VIN] = _vhr({"milLampStat": "null"}, service="N/A")
+    coordinator.async_update_listeners()
+    await hass.async_block_till_done()
+    assert hass.states.get(warning).state == "unknown"
+    assert hass.states.get(service).state == "unknown"
+
+
+async def test_tracker_tells_an_estimated_position(
+    hass, config_entry, mock_client, vehicle
+):
+    from homeassistant.helpers import entity_registry as er
+
+    from custom_components.uconnect.pyuconnect.client import Location
+
+    vehicle.location = Location(
+        latitude=48.1, longitude=11.5, altitude=448.3, is_approximate=True
+    )
+    config_entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(config_entry.entry_id)
+    await hass.async_block_till_done()
+
+    tracker = er.async_get(hass).async_get_entity_id(
+        "device_tracker", DOMAIN, f"{DOMAIN}_{VIN}_location"
+    )
+    attributes = hass.states.get(tracker).attributes
+    assert attributes["location_approximate"] is True
+    assert attributes["altitude"] == 448.3
+    # No accuracy: a larger one would make zones more likely to match
+    assert attributes.get("gps_accuracy", 0) == 0
+
+
+async def test_tracker_leaves_out_altitude_0_of_an_estimated_position(
+    hass, config_entry, mock_client, vehicle
+):
+    from homeassistant.helpers import entity_registry as er
+
+    from custom_components.uconnect.pyuconnect.client import Location
+
+    vehicle.location = Location(
+        latitude=48.1, longitude=11.5, altitude=0, is_approximate=True
+    )
+    config_entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(config_entry.entry_id)
+    await hass.async_block_till_done()
+
+    tracker = er.async_get(hass).async_get_entity_id(
+        "device_tracker", DOMAIN, f"{DOMAIN}_{VIN}_location"
+    )
+    assert hass.states.get(tracker).attributes["altitude"] is None
