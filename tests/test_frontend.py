@@ -27,19 +27,31 @@ CARD_URL = "/uconnect/uconnect-vehicle-card.js?v=" + json.loads(
 )["version"]
 
 
-class FakeResponse:
-    def __init__(
-        self, status: int, body: bytes = b"", content_type: str = "", hang: bool = False
-    ):
-        self.status = status
+class FakeContent:
+    def __init__(self, body: bytes, hang: bool):
         self._body = body
-        self.content_type = content_type
         self._hang = hang
 
-    async def read(self) -> bytes:
+    async def iter_chunked(self, size):
         if self._hang:
             await asyncio.Event().wait()
-        return self._body
+        for start in range(0, len(self._body), size):
+            yield self._body[start : start + size]
+
+
+class FakeResponse:
+    def __init__(
+        self,
+        status: int,
+        body: bytes = b"",
+        content_type: str = "",
+        hang: bool = False,
+        content_length: int | None = None,
+    ):
+        self.status = status
+        self.content_type = content_type
+        self.content = FakeContent(body, hang)
+        self.content_length = content_length
 
     async def __aenter__(self):
         return self

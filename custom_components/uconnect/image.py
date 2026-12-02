@@ -16,6 +16,7 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.util import dt as dt_util
 
+from .pyuconnect.api import _masked_vin
 from .pyuconnect.client import Vehicle
 
 from .const import DOMAIN
@@ -45,6 +46,17 @@ BROWSER_HEADERS = {
 }
 FETCH_HEADERS: tuple[dict[str, str], ...] = (BROWSER_HEADERS, {})
 
+# The pictures are a few hundred kilobytes. Larger ones are refused rather
+# than held in memory: the URL and what it serves are not under our control
+MAX_IMAGE_BYTES = 10 * 1024 * 1024
+
+# The types a picture is served with as the server sent them, others are
+# taken from the file itself. An SVG can hold script, which would run on Home
+# Assistant's origin when the picture is opened
+RASTER_TYPES = frozenset(
+    {"image/avif", "image/gif", "image/jpeg", "image/png", "image/webp"}
+)
+
 
 def _sniff_content_type(data: bytes) -> str:
     """Return the image type from the first bytes of a file."""
@@ -56,7 +68,17 @@ def _sniff_content_type(data: bytes) -> str:
         return "image/webp"
     if data[4:12] in (b"ftypavif", b"ftypavis"):
         return "image/avif"
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif"
+    # Anything else, an SVG among them, is never served as what it is
     return "image/png"
+
+
+def _plain_vin(vin: object) -> bool:
+    """Whether a VIN can name a cache file: it comes from the API, and one
+    holding a path separator would name a file outside the cache directory"""
+
+    return isinstance(vin, str) and vin.isascii() and vin.isalnum()
 
 
 PARALLEL_UPDATES = 0
@@ -72,6 +94,10 @@ async def async_setup_entry(
 
     entities = []
     for vehicle in coordinator.client.get_vehicles().values():
+        if not _plain_vin(vehicle.vin):
+            _LOGGER.warning("No image for a vehicle with an unexpected VIN")
+            continue
+
         image_url = getattr(vehicle, "image_url", None)
 
         if not image_url:
@@ -80,26 +106,28 @@ async def async_setup_entry(
                 result = await coordinator.async_run(
                     coordinator.client.get_vehicle_image, vehicle.vin
                 )
-                _LOGGER.debug(
-                    "get_vehicle_image response for %s: %s", vehicle.vin, result
-                )
                 if isinstance(result, dict):
                     items = result.get("items")
                     if isinstance(items, list) and items:
                         image_url = items[0].get("preciseImageURL")
+                _LOGGER.debug(
+                    "Vehicle image of %s: %s",
+                    _masked_vin(vehicle.vin),
+                    "found" if image_url else "none",
+                )
             except Exception as err:
                 response = getattr(err, "response", None)
                 status = getattr(response, "status_code", None)
                 if status in (400, 404):
                     _LOGGER.debug(
                         "Vehicle image unavailable for %s: HTTP %s",
-                        vehicle.vin,
+                        _masked_vin(vehicle.vin),
                         status,
                     )
                 else:
                     _LOGGER.error(
                         "Error calling get_vehicle_image for %s: %s: %s",
-                        vehicle.vin,
+                        _masked_vin(vehicle.vin),
                         type(err).__name__,
                         err,
                     )
@@ -110,6 +138,22 @@ async def async_setup_entry(
             )
 
     async_add_entities(entities)
+
+
+async def _read_limited(resp: aiohttp.ClientResponse) -> bytes | None:
+    """Read the body, None if it is larger than MAX_IMAGE_BYTES."""
+
+    length = resp.content_length
+    if length is not None and length > MAX_IMAGE_BYTES:
+        return None
+    chunks: list[bytes] = []
+    size = 0
+    async for chunk in resp.content.iter_chunked(64 * 1024):
+        size += len(chunk)
+        if size > MAX_IMAGE_BYTES:
+            return None
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 class UconnectVehicleImage(UconnectEntity, ImageEntity):
@@ -210,9 +254,15 @@ class UconnectVehicleImage(UconnectEntity, ImageEntity):
                                 "Failed to fetch vehicle image: HTTP %s", resp.status
                             )
                             return None
-                        data = await resp.read()
+                        data = await _read_limited(resp)
+                        if data is None:
+                            _LOGGER.warning(
+                                "Vehicle image larger than %d bytes, not fetched",
+                                MAX_IMAGE_BYTES,
+                            )
+                            return None
                         # Missing headers are reported as application/octet-stream
-                        if resp.content_type and resp.content_type.startswith("image/"):
+                        if resp.content_type in RASTER_TYPES:
                             self._attr_content_type = resp.content_type
                         else:
                             self._attr_content_type = _sniff_content_type(data)
@@ -227,7 +277,11 @@ class UconnectVehicleImage(UconnectEntity, ImageEntity):
     def _read_cache(self) -> bytes | None:
         """Read cached image from disk."""
         if self._cache_path.is_file():
-            data = self._cache_path.read_bytes()
+            # Earlier versions kept a picture of any size
+            with self._cache_path.open("rb") as file:
+                data = file.read(MAX_IMAGE_BYTES + 1)
+            if len(data) > MAX_IMAGE_BYTES:
+                return None
             # The content type is only known from a download, so after a
             # restart it is taken from the file itself
             self._attr_content_type = _sniff_content_type(data)

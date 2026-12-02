@@ -4,6 +4,7 @@ from typing import Any, Dict
 from datetime import datetime, timedelta, timezone
 from time import monotonic, sleep
 import logging
+import math
 
 from requests.exceptions import HTTPError, RequestException
 
@@ -31,19 +32,22 @@ _LOGGER = logging.getLogger(__name__)
 
 
 def convert(v: Any) -> Any:
-    if not isinstance(v, str):
-        return v
+    if isinstance(v, str):
+        if v == "null":
+            return None
 
-    if v == "null":
-        return None
-
-    try:
-        v = int(v)
-    except (ValueError, TypeError):
         try:
-            v = float(v)
+            v = int(v)
         except (ValueError, TypeError):
-            pass
+            try:
+                v = float(v)
+            except (ValueError, TypeError):
+                pass
+
+    # "NaN" and "inf" read as floats, as do NaN and Infinity in the JSON:
+    # no sensor can show them, and they compare as neither more nor less
+    if isinstance(v, float) and not math.isfinite(v):
+        return None
 
     return v
 

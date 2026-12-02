@@ -6,7 +6,7 @@ from typing import Final, Callable, Any
 from dataclasses import dataclass
 from datetime import datetime
 
-from .pyuconnect.client import Vehicle
+from .pyuconnect.client import Vehicle, _ms_timestamp, convert
 
 from homeassistant.components.sensor import (
     SensorDeviceClass,
@@ -434,11 +434,8 @@ class UconnectVhrSensor(SensorEntity, UconnectEntity):
         if not isinstance(report_card, dict):
             return None
 
-        ts = report_card.get("timestamp")
-        if ts is None:
-            return None
-
-        return datetime.fromtimestamp(ts / 1000).astimezone()
+        # A text or an out of range number must not fail the sensor
+        return _ms_timestamp(convert(report_card.get("timestamp")))
 
     @property
     def extra_state_attributes(self) -> dict[str, Any] | None:
@@ -505,11 +502,7 @@ class UconnectMaintenanceSensor(SensorEntity, UconnectEntity):
         if not history:
             return None
 
-        date = history[0].get("date")
-        if date is None:
-            return None
-
-        return datetime.fromtimestamp(date / 1000).astimezone()
+        return _ms_timestamp(convert(history[0].get("date")))
 
     @property
     def extra_state_attributes(self) -> dict[str, Any] | None:

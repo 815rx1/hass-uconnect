@@ -8,6 +8,7 @@ import re
 import threading
 import time
 import http.client as http_client
+from collections.abc import Iterable
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -101,9 +102,40 @@ _CREDENTIAL_MARKERS = (
 _ACCOUNT_IN_PATH = re.compile(r"(/accounts/)[^/?#]+")
 _VEHICLE_IN_PATH = re.compile(r"(/vehicles/)[^/?#]+")
 _VIN = re.compile(r"\b[A-HJ-NPR-Z0-9]{17}\b")
+# Also positionLatitude and the like, as in the vehicle finder notifications
 _COORDINATE = re.compile(
-    r'("(?:latitude|longitude|lat|lon|lng)"\s*:\s*)"?-?[0-9.]+"?', re.IGNORECASE
+    r'("(?:[a-z_]*latitude|[a-z_]*longitude|lat|lon|lng)"\s*:\s*)"?-?[0-9.]+"?',
+    re.IGNORECASE,
 )
+# Texts naming the owner or the car, as in the notifications and the vehicle
+# list
+_PERSONAL = re.compile(
+    r'("(?:firstName|lastName|nickname|licen[cs]ePlate|plateNumber|phone[a-z]*'
+    r'|mobile[a-z]*|address[a-z0-9]*|street[a-z]*|city|postalCode|zipCode)"'
+    r'\s*:\s*)"(?:[^"\\]|\\.)*"',
+    re.IGNORECASE,
+)
+# The owner's name, which the texts of the notifications also hold
+_NAME = re.compile(
+    r'"(?:firstName|lastName)"\s*:\s*"((?:[^"\\]|\\.){2,})"', re.IGNORECASE
+)
+# Where a name starts in the raw answer: not inside a word, but also right
+# after an escape such as \n or \u201e, whose last character is a letter
+_NAME_START = r"(?:(?<=\\[nrtbf])|(?<=\\u[0-9a-fA-F]{4})|(?<!\w))"
+
+
+def _owner_names(text: str) -> set[str]:
+    """The owner's names an answer holds, decoded, each part of a name of
+    several words also on its own"""
+
+    names = set()
+    for match in _NAME.finditer(text):
+        try:
+            name = json.loads(f'"{match.group(1)}"')
+        except ValueError:
+            continue
+        names.update(part for part in (name, *name.split()) if len(part) >= 2)
+    return names
 
 
 def _redacted_path(url: str | None) -> str:
@@ -138,13 +170,20 @@ def _masked_vin(vin: str | None) -> str:
     return f"…{vin[-4:]}" if vin else "?"
 
 
-def _redact(text: str, *secrets: str | None) -> str:
-    """Removes account details, VINs and coordinates from a logged answer"""
+def _redact(text: str, *secrets: str | None, names: Iterable[str] = ()) -> str:
+    """Removes account details, names, VINs and coordinates from a logged
+    answer. The names are replaced as whole words only, as they are written
+    and as JSON escapes them."""
 
     for secret in secrets:
         if secret:
             text = text.replace(secret, "*")
+    # The longest first, so a full name goes before its parts
+    for name in sorted(set(names), key=len, reverse=True):
+        for form in {name, json.dumps(name)[1:-1]}:
+            text = re.sub(_NAME_START + re.escape(form) + r"(?!\w)", "*", text)
     text = _VIN.sub("<vin>", text)
+    text = _PERSONAL.sub(r'\1"<redacted>"', text)
     return _COORDINATE.sub(r"\1<redacted>", text)
 
 
@@ -559,7 +598,12 @@ class API:
                 "%s: HTTP %s %s",
                 what,
                 r.status_code,
-                _redact(r.text[:4000], self.uid, self.email),
+                # The whole answer is cleaned before it is cut: a value cut
+                # in two would no longer be recognised, and the part logged
+                # can hold a text naming the owner without the field itself
+                _redact(
+                    r.text, self.uid, self.email, names=_owner_names(r.text)
+                )[:4000],
             )
 
     def _failure(self, r: Any) -> str:

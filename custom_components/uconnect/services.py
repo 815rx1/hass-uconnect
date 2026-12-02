@@ -6,12 +6,18 @@ import logging
 
 import voluptuous as vol
 
+from homeassistant.auth.permissions.const import POLICY_CONTROL
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import ATTR_DEVICE_ID
 from homeassistant.core import HomeAssistant, ServiceCall, callback
-from homeassistant.exceptions import ServiceValidationError
+from homeassistant.exceptions import (
+    ServiceValidationError,
+    Unauthorized,
+    UnknownUser,
+)
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import entity_registry as er
 
 from .pyuconnect.command import (
     COMMAND_CABIN_VENTILATION,
@@ -176,6 +182,7 @@ def async_setup_services(hass: HomeAssistant) -> None:
             securing=call.service in SERVICES_COMMANDS
             and SERVICES_COMMANDS[call.service].name in SECURING_COMMANDS,
         )
+        await _async_check_user(hass, call, coordinator, vin)
 
         if call.service == SERVICE_UPDATE:
             await coordinator.async_refresh()
@@ -203,10 +210,12 @@ def async_setup_services(hass: HomeAssistant) -> None:
 
     async def async_set_charge_schedule(call: ServiceCall) -> None:
         coordinator, vin = _resolve_target(hass, call)
+        await _async_check_user(hass, call, coordinator, vin)
         await coordinator.async_set_charge_schedule(vin, call.data["schedule"])
 
     async def async_set_charge_schedule_slot(call: ServiceCall) -> None:
         coordinator, vin = _resolve_target(hass, call)
+        await _async_check_user(hass, call, coordinator, vin)
         if not supports_emea_schedules(
             coordinator.client, coordinator.client.vehicles[vin]
         ):
@@ -253,6 +262,54 @@ def async_setup_services(hass: HomeAssistant) -> None:
         async_set_charge_schedule_slot,
         schema=SET_CHARGE_SCHEDULE_SLOT_SCHEMA,
     )
+
+
+async def _async_check_user(
+    hass: HomeAssistant,
+    call: ServiceCall,
+    coordinator: UconnectDataUpdateCoordinator,
+    vin: str,
+) -> None:
+    """Refuse the users who may not control the entities of the vehicle.
+
+    Home Assistant checks this for the actions of entities, the lock and the
+    buttons, not for these: a user who may only read states could otherwise
+    wake the car, start the climate or change the charge schedule. Calls
+    without a user, like those of automations, and administrators are
+    allowed; a script runs with the user who started it. A vehicle without
+    entities yet, like one added to the account after the setup, is left to
+    administrators.
+    """
+
+    if call.context.user_id is None:
+        return
+
+    user = await hass.auth.async_get_user(call.context.user_id)
+    if user is None:
+        raise UnknownUser(context=call.context, permission=POLICY_CONTROL)
+    if user.is_admin:
+        return
+
+    entity_registry = er.async_get(hass)
+    checked = False
+    for device in dr.async_entries_for_config_entry(
+        dr.async_get(hass), coordinator.config_entry.entry_id
+    ):
+        if (DOMAIN, vin) not in device.identifiers:
+            continue
+        for entity in er.async_entries_for_device(
+            entity_registry, device.id, include_disabled_entities=True
+        ):
+            if not user.permissions.check_entity(entity.entity_id, POLICY_CONTROL):
+                raise Unauthorized(
+                    context=call.context,
+                    entity_id=entity.entity_id,
+                    permission=POLICY_CONTROL,
+                )
+            checked = True
+
+    if not checked:
+        raise Unauthorized(context=call.context, permission=POLICY_CONTROL)
 
 
 def _resolve_target(

@@ -74,6 +74,7 @@ US, Canada, EU & Asia regions are supported. Try a different region if the origi
   - `HVAC On/Off`: Toggles the HVAC
   - `Comfort On/Off`: Another alternative to the above HVAC commands (depends on make/model)
   - `Update`: Asks the integration to update the data from the API immediately
+- A Home Assistant user may only call these actions, `Update` and the locking ones included, if allowed to control every entity of the vehicle, as for the entities themselves. For a vehicle that has no entities yet, only administrators may. Calls without a user, like those of automations, are not restricted, and a script started by a user is checked for that user.
 
 ## SiriusXM Guardian Vehicles
 
@@ -128,7 +129,7 @@ Charging that pauses for less than 30 minutes, like a wallbox following solar su
 
 **Bulk actions.** The trunk and liftgate are locks, not switches, so "turn off all switches" cannot open them. The remaining command switches (engine, preconditioning, climate, charging), the charge schedule entities and the charging level are configuration entities: they are not reached by turning off a whole area, floor or device, not bridged to HomeKit by default and not exposed to voice assistants. Switches exposed by earlier versions are taken out of Assist, Alexa and Google once; expose them again if you want them by voice. Actions with `entity_id: all`, or with a template listing every switch or button, do reach them though, Home Assistant makes no exception there. Leave the vehicle out of such actions. The charge schedule slots are selects for that reason, so turning all switches off or on leaves them alone.
 
-**Privacy.** Error messages and debug logs leave out the password, tokens, the account ID, the VIN and the position. The diagnostics download leaves them out too.
+**Privacy.** Error messages from the cloud and the logged answers of the cloud leave out the password, tokens and the account ID. The logged answers also leave out VINs, positions, the owner's name, phone numbers, the car's nickname, its number plate and address fields. Other log lines and the error messages of actions can still name a vehicle by its VIN. The diagnostics download leaves out the VIN, the account, the PIN and the position. The vehicle picture is only served as JPEG, PNG, WebP, GIF or AVIF, and only up to 10 MB.
 
 ## Switching from the original
 
