@@ -164,6 +164,18 @@ def _raise_for_status(
     )
 
 
+def _refuse_redirect(r: requests.Response, what: str) -> None:
+    """Raises for a redirect of a login step, which is not followed.
+
+    The answer is not the one asked for, and must not be read as a refused
+    login: it is an error like a server failure, retried after the login
+    pause, and never stored as rejected credentials.
+    """
+
+    if 300 <= r.status_code < 400:
+        raise Exception(f"{what}: redirected with HTTP {r.status_code}, not followed")
+
+
 def _masked_vin(vin: str | None) -> str:
     """The last characters of a VIN, enough to tell vehicles apart in a log"""
 
@@ -619,19 +631,25 @@ class API:
     def _gigya(self, method: str, call: str, params: dict) -> dict:
         """Calls the login service, keeping secrets out of any error raised.
 
-        The login sends the password and the session tokens as URL
-        parameters, and requests quotes the URL in its errors, which reach
-        the log and the frontend. The answer carries the session and the
-        profile, so only its outcome is logged.
+        The parameters of a POST hold the password or a session token, so
+        they go in the body: a URL ends up in server and proxy logs, and
+        requests quotes it in its errors. No login step follows a redirect,
+        a 307 or 308 would send the body on to another host. The answer
+        carries the session and the profile, so only its outcome is logged.
         """
 
+        values = {key: str(value) for key, value in params.items()}
         try:
             r = self.sess.request(
-                method=method, url=f"{self.brand.login_url}/{call}", params=params
+                method=method,
+                url=f"{self.brand.login_url}/{call}",
+                allow_redirects=False,
+                **({"params": values} if method == "GET" else {"data": values}),
             )
         except requests.exceptions.RequestException as err:
             raise Exception(f"{call}: {type(err).__name__}") from None
 
+        _refuse_redirect(r, call)
         if r.status_code >= 400:
             raise Exception(f"{call}: HTTP {r.status_code}")
 
@@ -697,7 +715,9 @@ class API:
             headers=self._default_aws_headers(self.brand.api.key)
             | {"content-type": "application/json"},
             json={"gigya_token": r["id_token"]},
+            allow_redirects=False,
         )
+        _refuse_redirect(r, "token exchange")
 
         _raise_for_status(r)
         r = r.json()
@@ -744,7 +764,9 @@ class API:
                     "Logins": {"cognito-identity.amazonaws.com": token},
                 }
             ),
+            allow_redirects=False,
         )
+        _refuse_redirect(r, "Cognito credentials")
 
         _raise_for_status(r)
         r = r.json()
