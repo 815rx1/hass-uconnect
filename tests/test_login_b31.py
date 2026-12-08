@@ -339,8 +339,12 @@ class _Wire:
 
         self.server = http.server.HTTPServer(("127.0.0.1", 0), Login)
         self.other = http.server.HTTPServer(("127.0.0.1", 0), Elsewhere)
-        for server in (self.server, self.other):
-            threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.threads = [
+            threading.Thread(target=server.serve_forever, daemon=True)
+            for server in (self.server, self.other)
+        ]
+        for thread in self.threads:
+            thread.start()
 
     @property
     def brand(self):
@@ -353,6 +357,9 @@ class _Wire:
         for server in (self.server, self.other):
             server.shutdown()
             server.server_close()
+        # No thread left behind, Home Assistant's test plugin checks that
+        for thread in self.threads:
+            thread.join(5)
 
     def step(self, name: str) -> dict:
         (found,) = [s for s in self.seen if s["path"].endswith(name)]
@@ -367,7 +374,9 @@ COGNITO = {
 }
 
 
-def test_login_on_the_wire():
+# The servers listen on this machine only. The Home Assistant test plugin
+# blocks sockets on Linux, as on the CI runners, socket_enabled lifts that
+def test_login_on_the_wire(socket_enabled):
     wire = _Wire()
     try:
         api = API("user@example.com", PASSWORD, "1234", wire.brand)
@@ -395,7 +404,7 @@ def test_login_on_the_wire():
     assert dict(parse_qsl(bootstrap["query"])) == {"apiKey": FIAT_EU.login_api_key}
 
 
-def test_redirect_on_the_wire_is_not_followed():
+def test_redirect_on_the_wire_is_not_followed(socket_enabled):
     wire = _Wire(redirect_login=True)
     try:
         api = API("user@example.com", PASSWORD, "1234", wire.brand)
