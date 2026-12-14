@@ -46,7 +46,7 @@ from .pyuconnect.command import (
 )
 
 from .charge_schedule import WEEKDAYS, format_time, supports_emea_schedules
-from .const import DOMAIN
+from .const import DOMAIN, masked_vin
 from .coordinator import UconnectDataUpdateCoordinator
 from .wake_guard import COMMAND_GROUPS, SECURING_COMMANDS
 
@@ -200,7 +200,7 @@ def async_setup_services(hass: HomeAssistant) -> None:
             )
         ):
             raise ServiceValidationError(
-                f"Action {call.service} is not supported by vehicle {vin}"
+                f"Action {call.service} is not supported by vehicle {masked_vin(vin)}"
             )
         if "temperature" in call.data:
             _LOGGER.warning(
@@ -220,7 +220,7 @@ def async_setup_services(hass: HomeAssistant) -> None:
             coordinator.client, coordinator.client.vehicles[vin]
         ):
             raise ServiceValidationError(
-                f"Vehicle {vin} does not report charge schedule slots"
+                f"Vehicle {masked_vin(vin)} does not report charge schedule slots"
             )
 
         changes = {}
@@ -364,7 +364,7 @@ def _resolve_target(
         vin = next(iter(known))
         coordinator = _pick_coordinator(loaded, vin)
         if coordinator is None:
-            raise ServiceValidationError(f"Vehicle {vin} is currently not available")
+            raise ServiceValidationError(f"Vehicle {masked_vin(vin)} is currently not available")
         return coordinator, vin
 
     device = dr.async_get(hass).async_get(device_id)
@@ -386,7 +386,7 @@ def _resolve_target(
 
     coordinator = _pick_coordinator(entries, vin)
     if coordinator is None:
-        raise ServiceValidationError(f"Vehicle {vin} is currently not available")
+        raise ServiceValidationError(f"Vehicle {masked_vin(vin)} is currently not available")
 
     return coordinator, vin
 

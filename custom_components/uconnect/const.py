@@ -2,6 +2,7 @@
 
 from datetime import timedelta
 
+from .pyuconnect.api import _masked_vin
 from .pyuconnect.brands import (
     ALFA_ROMEO_ASIA,
     ALFA_ROMEO_EU,
@@ -93,3 +94,11 @@ SWITCH_OFF_LOCATION_WINDOW: timedelta = timedelta(minutes=10)
 SWITCH_OFF_LOCATION_MARGIN: timedelta = timedelta(minutes=2)
 
 UNIT_DYNAMIC: str = "dynamic"
+
+
+def masked_vin(vin: str | None) -> str:
+    """The VIN as written to the log and to error messages: its last four
+    characters, enough to tell vehicles apart without giving the whole VIN
+    away when a log or a screenshot is shared."""
+
+    return _masked_vin(vin)

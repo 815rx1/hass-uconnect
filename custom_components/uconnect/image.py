@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio
 from datetime import timedelta
+import ipaddress
 import logging
 from pathlib import Path
 
 import aiohttp
+import yarl
 
 from homeassistant.components.image import ImageEntity
 from homeassistant.config_entries import ConfigEntry
@@ -16,10 +18,9 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.util import dt as dt_util
 
-from .pyuconnect.api import _masked_vin
 from .pyuconnect.client import Vehicle
 
-from .const import DOMAIN
+from .const import DOMAIN, masked_vin
 from .coordinator import UconnectDataUpdateCoordinator
 from .entity import UconnectEntity, was_added
 
@@ -57,9 +58,26 @@ RASTER_TYPES = frozenset(
     {"image/avif", "image/gif", "image/jpeg", "image/png", "image/webp"}
 )
 
+# Redirects are followed here rather than by aiohttp, so where each one
+# points is checked before anything is sent there
+REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+MAX_IMAGE_REDIRECTS = 5
 
-def _sniff_content_type(data: bytes) -> str:
-    """Return the image type from the first bytes of a file."""
+
+def _redirect_target(current: str, location: str | None) -> str | None:
+    """The URL a redirect from current points to, None if it names none"""
+
+    if not location:
+        return None
+    try:
+        return str(yarl.URL(current).join(yarl.URL(location)))
+    except (ValueError, UnicodeError):
+        return None
+
+
+def _sniff_content_type(data: bytes) -> str | None:
+    """Return the image type from the first bytes of a file, None if it is
+    not one of the raster types."""
     if data.startswith(bytes.fromhex("89504e47")):  # PNG
         return "image/png"
     if data.startswith(bytes.fromhex("ffd8")):  # JPEG
@@ -70,8 +88,46 @@ def _sniff_content_type(data: bytes) -> str:
         return "image/avif"
     if data[:6] in (b"GIF87a", b"GIF89a"):
         return "image/gif"
-    # Anything else, an SVG among them, is never served as what it is
-    return "image/png"
+    # Anything else, an SVG or a web page among them, is not served at all
+    return None
+
+
+def _safe_image_url(url: object) -> bool:
+    """Whether the picture may be fetched from url.
+
+    The URL comes from the cloud and is fetched by Home Assistant, inside the
+    home network. Only https to a host name is taken: never plain http, and
+    never an address such as 192.168.1.1 or 127.0.0.1, which would point the
+    download at a device in the home. Any host name is allowed, the picture
+    servers differ between brands and change.
+    """
+
+    if not isinstance(url, str):
+        return False
+    try:
+        # Parsed as aiohttp parses it: the host as it goes to the resolver,
+        # so a spelling with other dots or full-width digits is seen as the
+        # address it stands for
+        parts = yarl.URL(url.strip())
+        host = parts.raw_host
+    except (ValueError, UnicodeError):
+        return False
+    if (parts.scheme or "").lower() != "https" or not host:
+        return False
+    host = host.strip("[]").rstrip(".")
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    else:
+        return False
+    # Spellings of an address that are not dotted quads, like 2130706433 or
+    # 0x7f.1, which some resolvers still take. No real top level domain is a
+    # number.
+    last = host.rsplit(".", 1)[-1].lower()
+    if not last or last.isdigit() or last.startswith("0x"):
+        return False
+    return host.lower() != "localhost" and not host.lower().endswith(".localhost")
 
 
 def _plain_vin(vin: object) -> bool:
@@ -112,7 +168,7 @@ async def async_setup_entry(
                         image_url = items[0].get("preciseImageURL")
                 _LOGGER.debug(
                     "Vehicle image of %s: %s",
-                    _masked_vin(vehicle.vin),
+                    masked_vin(vehicle.vin),
                     "found" if image_url else "none",
                 )
             except Exception as err:
@@ -121,13 +177,13 @@ async def async_setup_entry(
                 if status in (400, 404):
                     _LOGGER.debug(
                         "Vehicle image unavailable for %s: HTTP %s",
-                        _masked_vin(vehicle.vin),
+                        masked_vin(vehicle.vin),
                         status,
                     )
                 else:
                     _LOGGER.error(
                         "Error calling get_vehicle_image for %s: %s: %s",
-                        _masked_vin(vehicle.vin),
+                        masked_vin(vehicle.vin),
                         type(err).__name__,
                         err,
                     )
@@ -225,8 +281,12 @@ class UconnectVehicleImage(UconnectEntity, ImageEntity):
         # Download and cache
         data = await self._fetch_image(url)
         if data is not None:
-            await self.hass.async_add_executor_job(self._write_cache, data, url)
-            self._cached_url = url
+            written = await self.hass.async_add_executor_job(
+                self._write_cache, data, url
+            )
+            # Not cached, the picture is fetched again on the next view
+            # rather than an older file being served
+            self._cached_url = url if written else None
             self._failed_at = None
             return data
 
@@ -236,46 +296,113 @@ class UconnectVehicleImage(UconnectEntity, ImageEntity):
 
     async def _fetch_image(self, url: str) -> bytes | None:
         """Download image from URL."""
+        if not _safe_image_url(url):
+            _LOGGER.warning(
+                "Vehicle image not fetched: only https to a host name is allowed"
+            )
+            return None
         try:
             session = async_get_clientsession(self.hass)
             async with asyncio.timeout(IMAGE_FETCH_TIMEOUT):
                 for headers in FETCH_HEADERS:
-                    async with session.get(
-                        url, headers=headers, timeout=aiohttp.ClientTimeout(total=30)
-                    ) as resp:
-                        if resp.status == 403:
-                            _LOGGER.debug(
-                                "Vehicle image rejected with HTTP 403 for User-Agent %s",
-                                headers.get("User-Agent", "default"),
-                            )
-                            continue
-                        if resp.status != 200:
-                            _LOGGER.warning(
-                                "Failed to fetch vehicle image: HTTP %s", resp.status
-                            )
-                            return None
-                        data = await _read_limited(resp)
-                        if data is None:
-                            _LOGGER.warning(
-                                "Vehicle image larger than %d bytes, not fetched",
-                                MAX_IMAGE_BYTES,
-                            )
-                            return None
-                        # Missing headers are reported as application/octet-stream
-                        if resp.content_type in RASTER_TYPES:
-                            self._attr_content_type = resp.content_type
-                        else:
-                            self._attr_content_type = _sniff_content_type(data)
-                        return data
-        except Exception:
-            _LOGGER.exception("Error fetching vehicle image")
+                    outcome, data = await self._fetch_with(session, url, headers)
+                    if outcome == "forbidden":
+                        _LOGGER.debug(
+                            "Vehicle image rejected with HTTP 403 for User-Agent %s",
+                            headers.get("User-Agent", "default"),
+                        )
+                        continue
+                    return data
+        except Exception as err:
+            # Not the traceback: the error of a failed connection names the
+            # URL, which the cloud chose
+            _LOGGER.warning("Error fetching vehicle image: %s", type(err).__name__)
             return None
 
         _LOGGER.warning("Failed to fetch vehicle image: HTTP 403")
         return None
 
+    async def _fetch_with(
+        self, session: aiohttp.ClientSession, url: str, headers: dict[str, str]
+    ) -> tuple[str, bytes | None]:
+        """Download the picture with one set of headers.
+
+        Returns "forbidden" for a 403, to try the next set, otherwise "done"
+        with the picture or None. Redirects are followed here, each one only
+        once its target passed the same check as the URL itself: aiohttp would
+        send the request first and tell where it went afterwards.
+        """
+
+        current = url
+        for _ in range(MAX_IMAGE_REDIRECTS + 1):
+            async with session.get(
+                current,
+                headers=headers,
+                timeout=aiohttp.ClientTimeout(total=30),
+                allow_redirects=False,
+            ) as resp:
+                if resp.status in REDIRECT_STATUSES:
+                    target = _redirect_target(current, resp.headers.get("Location"))
+                    if target is None or not _safe_image_url(target):
+                        _LOGGER.warning(
+                            "Vehicle image not fetched: redirected to a URL "
+                            "other than https to a host name"
+                        )
+                        return "done", None
+                    current = target
+                    continue
+                if resp.status == 403:
+                    return "forbidden", None
+                if resp.status != 200:
+                    _LOGGER.warning(
+                        "Failed to fetch vehicle image: HTTP %s", resp.status
+                    )
+                    return "done", None
+                data = await _read_limited(resp)
+                if data is None:
+                    _LOGGER.warning(
+                        "Vehicle image larger than %d bytes, not fetched",
+                        MAX_IMAGE_BYTES,
+                    )
+                    return "done", None
+                sniffed = _sniff_content_type(data)
+                if sniffed is None:
+                    _LOGGER.warning(
+                        "Vehicle image not taken: not a known picture format"
+                    )
+                    return "done", None
+                # Missing headers are reported as application/octet-stream
+                if resp.content_type in RASTER_TYPES:
+                    self._attr_content_type = resp.content_type
+                else:
+                    self._attr_content_type = sniffed
+                return "done", data
+
+        _LOGGER.warning(
+            "Vehicle image not fetched: more than %d redirects", MAX_IMAGE_REDIRECTS
+        )
+        return "done", None
+
+    def _cache_error(self, what: str, err: OSError) -> None:
+        """Logs a failed access to the cache files. Not the error itself: it
+        names the file, whose name is the full VIN."""
+
+        _LOGGER.warning(
+            "Cannot %s the cached image of %s: %s",
+            what,
+            masked_vin(self._cache_path.stem),
+            err.strerror or type(err).__name__,
+        )
+
     def _read_cache(self) -> bytes | None:
         """Read cached image from disk."""
+        try:
+            return self._read_cache_file()
+        except OSError as err:
+            self._cache_error("read", err)
+            return None
+
+    def _read_cache_file(self) -> bytes | None:
         if self._cache_path.is_file():
             # Earlier versions kept a picture of any size
             with self._cache_path.open("rb") as file:
@@ -283,15 +410,25 @@ class UconnectVehicleImage(UconnectEntity, ImageEntity):
             if len(data) > MAX_IMAGE_BYTES:
                 return None
             # The content type is only known from a download, so after a
-            # restart it is taken from the file itself
-            self._attr_content_type = _sniff_content_type(data)
+            # restart it is taken from the file itself. Earlier versions
+            # kept files of any kind, those are not served.
+            sniffed = _sniff_content_type(data)
+            if sniffed is None:
+                return None
+            self._attr_content_type = sniffed
             return data
         return None
 
     def _read_cache_info(self) -> tuple[str | None, float | None]:
         """Read the URL and modification time of the cached image."""
-        mtime = self._cache_path.stat().st_mtime if self._cache_path.is_file() else None
-        return self._read_cached_url(), mtime
+        try:
+            mtime = (
+                self._cache_path.stat().st_mtime if self._cache_path.is_file() else None
+            )
+            return self._read_cached_url(), mtime
+        except OSError as err:
+            self._cache_error("read", err)
+            return None, None
 
     def _read_cached_url(self) -> str | None:
         """Read the URL of the cached image."""
@@ -299,8 +436,19 @@ class UconnectVehicleImage(UconnectEntity, ImageEntity):
             return self._url_path.read_text().strip()
         return None
 
-    def _write_cache(self, data: bytes, url: str) -> None:
-        """Write image and its source URL to disk."""
-        self._cache_path.parent.mkdir(parents=True, exist_ok=True)
-        self._cache_path.write_bytes(data)
-        self._url_path.write_text(url)
+    def _write_cache(self, data: bytes, url: str) -> bool:
+        """Write image and its source URL to disk, whether that worked."""
+        try:
+            self._cache_path.parent.mkdir(parents=True, exist_ok=True)
+            self._cache_path.write_bytes(data)
+            self._url_path.write_text(url)
+        except OSError as err:
+            self._cache_error("write", err)
+            # An older or half written file must not be served for this URL
+            for path in (self._cache_path, self._url_path):
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            return False
+        return True

@@ -23,7 +23,7 @@ from .pyuconnect.command import (
     Command,
 )
 
-from .const import DOMAIN, CONF_ADD_COMMAND_ENTITIES
+from .const import DOMAIN, CONF_ADD_COMMAND_ENTITIES, masked_vin
 from .coordinator import UconnectDataUpdateCoordinator
 from .entity import UconnectCommandEntity, was_added
 
@@ -203,7 +203,7 @@ class UconnectLock(LockEntity, UconnectCommandEntity):
         except HomeAssistantError:
             raise
         except Exception as err:
-            _LOGGER.error("Failed to lock %s: %s", self.vehicle.vin, err)
+            _LOGGER.error("Failed to lock %s: %s", masked_vin(self.vehicle.vin), err)
             raise HomeAssistantError(f"Failed to lock: {err}") from err
 
     async def async_unlock(self, **kwargs):
@@ -216,5 +216,5 @@ class UconnectLock(LockEntity, UconnectCommandEntity):
         except HomeAssistantError:
             raise
         except Exception as err:
-            _LOGGER.error("Failed to unlock %s: %s", self.vehicle.vin, err)
+            _LOGGER.error("Failed to unlock %s: %s", masked_vin(self.vehicle.vin), err)
             raise HomeAssistantError(f"Failed to unlock: {err}") from err

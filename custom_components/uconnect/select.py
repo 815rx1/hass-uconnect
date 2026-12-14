@@ -21,7 +21,7 @@ from .pyuconnect.api import (
 )
 
 from .charge_schedule import enabled_days
-from .const import DOMAIN, CONF_ADD_COMMAND_ENTITIES
+from .const import DOMAIN, CONF_ADD_COMMAND_ENTITIES, masked_vin
 from .coordinator import UconnectDataUpdateCoordinator
 from .entity import UconnectEntity, schedule_slot_count, was_added
 
@@ -106,7 +106,7 @@ class UconnectSelectSetChargingLevel(SelectEntity, UconnectEntity):
         # the vehicle each time for nothing
         if option == self.current_option:
             _LOGGER.debug(
-                "Charging level of %s is already %s, not sent", self.vehicle.vin, option
+                "Charging level of %s is already %s, not sent", masked_vin(self.vehicle.vin), option
             )
             return
 

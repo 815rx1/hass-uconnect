@@ -64,9 +64,13 @@ class FakeSession:
     def __init__(self, responses):
         self.responses = list(responses)
         self.headers = []
+        self.urls = []
 
-    def get(self, url, headers=None, timeout=None):
+    def get(self, url, headers=None, timeout=None, allow_redirects=True):
+        # The integration follows redirects itself, checking each target
+        assert allow_redirects is False
         self.headers.append(headers)
+        self.urls.append(url)
         return self.responses.pop(0)
 
 

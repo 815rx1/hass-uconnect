@@ -176,11 +176,11 @@ async def test_image_at_the_limit_is_taken(hass):
     assert data == exact
 
 
-async def test_svg_is_never_served_as_svg(hass):
+async def test_svg_is_never_served(hass):
     svg = b'<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>'
-    entity, _, data = await fetch(hass, [StreamedResponse(200, svg, "image/svg+xml")])
-    assert data == svg
-    assert entity._attr_content_type == "image/png"
+    _, _, data = await fetch(hass, [StreamedResponse(200, svg, "image/svg+xml")])
+    # Since b32 not served at all, rather than as a PNG
+    assert data is None
 
 
 async def test_raster_type_from_the_server_is_kept(hass):
@@ -190,7 +190,7 @@ async def test_raster_type_from_the_server_is_kept(hass):
 
 def test_gif_is_sniffed():
     assert _sniff_content_type(b"GIF89a....") == "image/gif"
-    assert _sniff_content_type(b"<svg") == "image/png"
+    assert _sniff_content_type(b"<svg") is None
 
 
 async def test_oversized_cache_file_is_not_served(hass, tmp_path: Path):

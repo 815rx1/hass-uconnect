@@ -88,6 +88,8 @@ def make_vehicle() -> Vehicle:
     ]
     vehicle.enabled_services = [*vehicle.supported_commands, "CPPLUS"]
     _update_vehicle(vehicle, load_fixture("status_500e.json"))
+    # As after a poll whose answer had the charge data in it
+    vehicle.ev_info_fresh = True
     return vehicle
 
 

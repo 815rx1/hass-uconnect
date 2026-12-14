@@ -52,6 +52,7 @@ from homeassistant.util import dt as dt_util
 
 from .charge_schedule import supports_emea_schedules
 from .const import (
+    masked_vin,
     CONF_BRAND_REGION,
     CONF_CHARGING_REFRESH_INTERVAL,
     CONF_DISABLE_TLS_VERIFICATION,
@@ -693,7 +694,7 @@ class UconnectDataUpdateCoordinator(DataUpdateCoordinator):
                 if (reason := await self._location_request_refused(vin)) is not None:
                     _LOGGER.info(
                         "Location of %s not requested after the switch-off: %s",
-                        vin,
+                        masked_vin(vin),
                         reason,
                     )
                     return
@@ -704,7 +705,7 @@ class UconnectDataUpdateCoordinator(DataUpdateCoordinator):
                 _LOGGER.info(
                     "Requesting the location of %s, the last one is older than "
                     "the switch-off",
-                    vin,
+                    masked_vin(vin),
                 )
                 try:
                     result = await self._async_run_locked(
@@ -713,20 +714,20 @@ class UconnectDataUpdateCoordinator(DataUpdateCoordinator):
                 except PinRejectedError:
                     guard.forget(vin, record)
                     await self._async_save_pin_rejection()
-                    _LOGGER.info("Location request of %s: the PIN was rejected", vin)
+                    _LOGGER.info("Location request of %s: the PIN was rejected", masked_vin(vin))
                     return
                 except Exception as err:
                     if is_auth_error(err):
                         self._note_credentials_rejected()
                     if _refused_before_queued(err):
                         guard.forget(vin, record)
-                    _LOGGER.info("Location request of %s failed: %s", vin, err)
+                    _LOGGER.info("Location request of %s failed: %s", masked_vin(vin), err)
                     return
 
         if result:
             guard.command_confirmed(record)
         else:
-            _LOGGER.info("Location request of %s was not confirmed", vin)
+            _LOGGER.info("Location request of %s was not confirmed", masked_vin(vin))
         await self.async_refresh()
 
     async def _location_request_refused(self, vin: str) -> str | None:
@@ -855,7 +856,7 @@ class UconnectDataUpdateCoordinator(DataUpdateCoordinator):
                         self.client.get_vehicle_health_report, vin
                     )
                 except Exception as err:
-                    _LOGGER.debug("VHR not available for %s: %s", vin, err)
+                    _LOGGER.debug("VHR not available for %s: %s", masked_vin(vin), err)
 
                 try:
                     self.maintenance_data[vin] = await self.async_run(
@@ -863,7 +864,7 @@ class UconnectDataUpdateCoordinator(DataUpdateCoordinator):
                     )
                 except Exception as err:
                     _LOGGER.debug(
-                        "Maintenance history not available for %s: %s", vin, err
+                        "Maintenance history not available for %s: %s", masked_vin(vin), err
                     )
 
             # Only electrified vehicles have charge schedules. EMEA vehicles
@@ -878,7 +879,7 @@ class UconnectDataUpdateCoordinator(DataUpdateCoordinator):
                     )
                 except Exception as err:
                     _LOGGER.debug(
-                        "Charge schedules not available for %s: %s", vin, err
+                        "Charge schedules not available for %s: %s", masked_vin(vin), err
                     )
 
             last = self._last_svla_attempt.get(vin)
@@ -896,7 +897,7 @@ class UconnectDataUpdateCoordinator(DataUpdateCoordinator):
                 self.svla_data.pop(vin, None)
                 self._last_svla_attempt.pop(vin, None)
                 _LOGGER.debug(
-                    "Stolen vehicle status not available for %s: %s", vin, err
+                    "Stolen vehicle status not available for %s: %s", masked_vin(vin), err
                 )
 
     async def async_set_charge_schedule(self, vin: str, schedule: dict) -> None:
@@ -1037,7 +1038,7 @@ class UconnectDataUpdateCoordinator(DataUpdateCoordinator):
         if self.client.api.pin_rejected:
             raise PinRejected(self.client.api.pin_locked)
         if vin not in self.client.vehicles:
-            raise ServiceValidationError(f"Vehicle {vin} is currently not available")
+            raise ServiceValidationError(f"Vehicle {masked_vin(vin)} is currently not available")
 
     @staticmethod
     def _raise_pin_missing() -> NoReturn:

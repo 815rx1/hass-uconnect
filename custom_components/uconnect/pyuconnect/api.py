@@ -108,11 +108,14 @@ _COORDINATE = re.compile(
     re.IGNORECASE,
 )
 # Texts naming the owner or the car, as in the notifications and the vehicle
-# list
+# list, and the ids of accounts. The account's own address is replaced as a
+# secret already, another one, as of a second driver, is caught here. A
+# number is replaced as well as a text, an id may come as either.
 _PERSONAL = re.compile(
     r'("(?:firstName|lastName|nickname|licen[cs]ePlate|plateNumber|phone[a-z]*'
-    r'|mobile[a-z]*|address[a-z0-9]*|street[a-z]*|city|postalCode|zipCode)"'
-    r'\s*:\s*)"(?:[^"\\]|\\.)*"',
+    r'|mobile[a-z]*|address[a-z0-9]*|street[a-z]*|city|postalCode|zipCode'
+    r'|userId|email)"'
+    r'\s*:\s*)(?:"(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?)',
     re.IGNORECASE,
 )
 # The owner's name, which the texts of the notifications also hold

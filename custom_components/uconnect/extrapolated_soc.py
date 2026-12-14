@@ -29,7 +29,7 @@ from homeassistant.helpers.restore_state import RestoredExtraData, RestoreEntity
 from .pyuconnect.client import Vehicle
 from .pyuconnect.command import COMMAND_DEEP_REFRESH
 
-from .const import DOMAIN
+from .const import DOMAIN, masked_vin
 from .coordinator import (
     PinRejected,
     UconnectDataUpdateCoordinator,
@@ -414,7 +414,7 @@ class UconnectExtrapolatedSocSensor(RestoreEntity, SensorEntity, UconnectEntity)
                 self._state = SocEstimationState.from_dict(stored)
                 _LOGGER.debug(
                     "Restored SOC estimation state for %s: %s",
-                    self.vehicle.vin,
+                    masked_vin(self.vehicle.vin),
                     self._state,
                 )
             except (KeyError, TypeError, ValueError) as err:
@@ -494,7 +494,7 @@ class UconnectExtrapolatedSocSensor(RestoreEntity, SensorEntity, UconnectEntity)
         """
         guard = async_get_wake_guard(self.hass)
         await guard.async_flush()
-        _LOGGER.info("Triggering deep refresh for %s", self._vin)
+        _LOGGER.info("Triggering deep refresh for %s", masked_vin(self._vin))
         try:
             await self.coordinator.async_command(
                 self._vin,
@@ -510,7 +510,7 @@ class UconnectExtrapolatedSocSensor(RestoreEntity, SensorEntity, UconnectEntity)
                 guard.forget(self._vin, record)
             if isinstance(err, PinRejected):
                 guard.stop_session(self._vin)
-            _LOGGER.warning("Deep refresh for %s not sent: %s", self._vin, err)
+            _LOGGER.warning("Deep refresh for %s not sent: %s", masked_vin(self._vin), err)
         except Exception as err:
             # Refused outright by the cloud, like a 500e that is not plugged
             # in, or stopped at the PIN authentication: nothing reached the
@@ -522,7 +522,7 @@ class UconnectExtrapolatedSocSensor(RestoreEntity, SensorEntity, UconnectEntity)
             failures = guard.auto_refresh_failed(self._vin)
             _LOGGER.warning(
                 "Deep refresh failed for %s (%d/%d): %s",
-                self._vin,
+                masked_vin(self._vin),
                 failures,
                 AUTO_REFRESH_MAX_FAILURES,
                 err,
@@ -585,6 +585,8 @@ class UconnectExtrapolatedSocSensor(RestoreEntity, SensorEntity, UconnectEntity)
         vehicle = coordinator.client.get_vehicles().get(self._vin)
         if vehicle is None:
             return "the vehicle is not in the account"
+        if getattr(vehicle, "ev_info_fresh", False) is not True:
+            return "the last update brought no charge data"
         if getattr(vehicle, "charging", None) is not True:
             return "the vehicle is not reported as charging"
         if getattr(vehicle, "plugged_in", None) is False:
@@ -653,13 +655,13 @@ class UconnectExtrapolatedSocSensor(RestoreEntity, SensorEntity, UconnectEntity)
 
             if not self._can_deep_refresh():
                 _LOGGER.debug(
-                    "No deep refresh for %s now: no PIN, or not offered", self._vin
+                    "No deep refresh for %s now: no PIN, or not offered", masked_vin(self._vin)
                 )
                 self._schedule_deep_refresh(DEEP_REFRESH_RECHECK)
                 return
 
             if (blocker := self._refresh_blocker()) is not None:
-                _LOGGER.debug("No deep refresh for %s now: %s", self._vin, blocker)
+                _LOGGER.debug("No deep refresh for %s now: %s", masked_vin(self._vin), blocker)
                 self._schedule_deep_refresh(DEEP_REFRESH_RECHECK)
                 return
 
@@ -673,7 +675,7 @@ class UconnectExtrapolatedSocSensor(RestoreEntity, SensorEntity, UconnectEntity)
             if decision.decision is Decision.WAIT:
                 _LOGGER.debug(
                     "Deep refresh for %s in %s: %s",
-                    self._vin,
+                    masked_vin(self._vin),
                     decision.wait,
                     decision.reason,
                 )
@@ -683,7 +685,7 @@ class UconnectExtrapolatedSocSensor(RestoreEntity, SensorEntity, UconnectEntity)
             if decision.decision is Decision.SESSION_DONE:
                 _LOGGER.info(
                     "No more deep refreshes for %s this charge: %s",
-                    self._vin,
+                    masked_vin(self._vin),
                     decision.reason,
                 )
                 self.async_write_ha_state()
@@ -698,7 +700,7 @@ class UconnectExtrapolatedSocSensor(RestoreEntity, SensorEntity, UconnectEntity)
             self.coordinator.config_entry.async_create_background_task(
                 self.hass,
                 self._async_do_deep_refresh(decision.record),
-                f"uconnect deep refresh {self._vin}",
+                f"uconnect deep refresh {masked_vin(self._vin)}",
             )
 
         self._cancel_deep_refresh()
@@ -725,7 +727,7 @@ class UconnectExtrapolatedSocSensor(RestoreEntity, SensorEntity, UconnectEntity)
             self.coordinator.config_entry.async_create_background_task(
                 self.hass,
                 self._async_refresh_after_stop(stopped_upload),
-                f"uconnect refresh after stop {self._vin}",
+                f"uconnect refresh after stop {masked_vin(self._vin)}",
             )
 
         self._cancel_refresh_after_stop()
@@ -748,6 +750,10 @@ class UconnectExtrapolatedSocSensor(RestoreEntity, SensorEntity, UconnectEntity)
         vehicle = coordinator.client.get_vehicles().get(self._vin)
         if vehicle is None:
             return "the vehicle is not in the account"
+        # Charge data carried over from an earlier poll may show a stop that
+        # is long over, or a cable long pulled
+        if getattr(vehicle, "ev_info_fresh", False) is not True:
+            return "the last update brought no charge data"
         if getattr(vehicle, "charging", None) is not False:
             return "the vehicle is not reported as stopped"
         if getattr(vehicle, "plugged_in", None) is not True:
@@ -767,14 +773,14 @@ class UconnectExtrapolatedSocSensor(RestoreEntity, SensorEntity, UconnectEntity)
     ) -> None:
         self._unsub_after_stop = None
         if (reason := self._after_stop_blocker(stopped_upload)) is not None:
-            _LOGGER.info("No refresh of %s after the charge stopped: %s", self._vin, reason)
+            _LOGGER.info("No refresh of %s after the charge stopped: %s", masked_vin(self._vin), reason)
             return
         guard = async_get_wake_guard(self.hass)
         session = guard.session(self._vin).started
         if session is not None and session == self._after_stop_session:
             _LOGGER.info(
                 "No refresh of %s after the charge stopped: done once for this charge",
-                self._vin,
+                masked_vin(self._vin),
             )
             return
         try:
@@ -785,7 +791,7 @@ class UconnectExtrapolatedSocSensor(RestoreEntity, SensorEntity, UconnectEntity)
             if err.wait is not None and not retry:
                 _LOGGER.debug(
                     "Refresh of %s after the charge stopped in %s: %s",
-                    self._vin,
+                    masked_vin(self._vin),
                     err.wait,
                     err,
                 )
@@ -796,18 +802,18 @@ class UconnectExtrapolatedSocSensor(RestoreEntity, SensorEntity, UconnectEntity)
                     self.coordinator.config_entry.async_create_background_task(
                         self.hass,
                         self._async_refresh_after_stop(stopped_upload, retry=True),
-                        f"uconnect refresh after stop {self._vin}",
+                        f"uconnect refresh after stop {masked_vin(self._vin)}",
                     )
 
                 self._unsub_after_stop = async_call_later(self.hass, err.wait, _retry)
                 return
-            _LOGGER.info("No refresh of %s after the charge stopped: %s", self._vin, err)
+            _LOGGER.info("No refresh of %s after the charge stopped: %s", masked_vin(self._vin), err)
             return
         self._after_stop_session = session
         record = guard.record_command(self._vin, COMMAND_DEEP_REFRESH.name)
         await guard.async_flush()
         _LOGGER.info(
-            "Refreshing %s once, the charge stopped with the cable still in", self._vin
+            "Refreshing %s once, the charge stopped with the cable still in", masked_vin(self._vin)
         )
         try:
             await self.coordinator.async_command(
@@ -818,11 +824,11 @@ class UconnectExtrapolatedSocSensor(RestoreEntity, SensorEntity, UconnectEntity)
             )
         except ServiceValidationError as err:
             guard.forget(self._vin, record)
-            _LOGGER.info("Refresh of %s after the charge stopped not sent: %s", self._vin, err)
+            _LOGGER.info("Refresh of %s after the charge stopped not sent: %s", masked_vin(self._vin), err)
         except Exception as err:
             if _refused_before_queued(err.__cause__ or err):
                 guard.forget(self._vin, record)
-            _LOGGER.info("Refresh of %s after the charge stopped failed: %s", self._vin, err)
+            _LOGGER.info("Refresh of %s after the charge stopped failed: %s", masked_vin(self._vin), err)
         else:
             guard.command_confirmed(record)
 
@@ -904,7 +910,7 @@ class UconnectExtrapolatedSocSensor(RestoreEntity, SensorEntity, UconnectEntity)
             ):
                 _LOGGER.debug(
                     "New charge for %s at %.1f%%, driven since the last one",
-                    self.vehicle.vin,
+                    masked_vin(self.vehicle.vin),
                     current_soc,
                 )
                 self._state.is_charging = False
@@ -921,7 +927,7 @@ class UconnectExtrapolatedSocSensor(RestoreEntity, SensorEntity, UconnectEntity)
                 _LOGGER.debug(
                     "Rejecting SOC drop during charging for %s: "
                     "reported %.1f%% but last known was %.1f%%",
-                    self.vehicle.vin,
+                    masked_vin(self.vehicle.vin),
                     current_soc,
                     self._state.last_actual_soc,
                 )
@@ -953,7 +959,7 @@ class UconnectExtrapolatedSocSensor(RestoreEntity, SensorEntity, UconnectEntity)
                 ):
                     _LOGGER.debug(
                         "Accepting idle SOC update for %s: %.1f%% (last reported %s%%)",
-                        self.vehicle.vin,
+                        masked_vin(self.vehicle.vin),
                         current_soc,
                         self._state.last_vehicle_soc,
                     )
@@ -961,7 +967,7 @@ class UconnectExtrapolatedSocSensor(RestoreEntity, SensorEntity, UconnectEntity)
                     _LOGGER.debug(
                         "Skipping idle SOC update for %s: "
                         "%.1f%% above last reported %.1f%% (stale data)",
-                        self.vehicle.vin,
+                        masked_vin(self.vehicle.vin),
                         current_soc,
                         self._state.last_vehicle_soc,
                     )
@@ -1053,7 +1059,7 @@ class UconnectExtrapolatedSocSensor(RestoreEntity, SensorEntity, UconnectEntity)
                     _LOGGER.debug(
                         "Same state of charge uploaded again for %s after %.1f%% "
                         "were due, waiting for the next upload",
-                        self.vehicle.vin,
+                        masked_vin(self.vehicle.vin),
                         expected,
                     )
             if (
@@ -1082,7 +1088,7 @@ class UconnectExtrapolatedSocSensor(RestoreEntity, SensorEntity, UconnectEntity)
                     _LOGGER.debug(
                         "Locked in idle drain for %s: adjusted SOC %.1f%% -> %.1f%% "
                         "(%.3f%% over %.1fh)",
-                        self.vehicle.vin,
+                        masked_vin(self.vehicle.vin),
                         old_soc,
                         self._state.last_actual_soc,
                         drain,
@@ -1259,7 +1265,7 @@ class UconnectExtrapolatedSocSensor(RestoreEntity, SensorEntity, UconnectEntity)
         _LOGGER.debug(
             "Updated correction factor to %.2f for %s (actual: %.1f%%, expected: %.1f%%)",
             self._state.learned_correction_factor,
-            self.vehicle.vin,
+            masked_vin(self.vehicle.vin),
             actual_change,
             expected_change,
         )
@@ -1329,7 +1335,7 @@ class UconnectExtrapolatedSocSensor(RestoreEntity, SensorEntity, UconnectEntity)
         _LOGGER.debug(
             "Updated idle drain rate to %.3f%%/h for %s (actual drain: %.1f%% over %.1fh)",
             self._state.idle_drain_rate_pct_per_hour,
-            self.vehicle.vin,
+            masked_vin(self.vehicle.vin),
             actual_change,
             elapsed_hours,
         )

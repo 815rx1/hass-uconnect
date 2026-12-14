@@ -381,6 +381,11 @@ class Vehicle:
     # how fresh the values are; timestamp_info is when the cloud answered
     timestamp_vehicle_info: datetime | None = None
     timestamp_ev_info: datetime | None = None
+    # Whether the last poll read charge data (evInfo) from the cloud. When
+    # both status endpoints fail, the last values are carried over for up to
+    # STATUS_BLOCK_MAX_AGE, the charging flag included, and must not be taken
+    # as current for an automatic wake-up.
+    ev_info_fresh: bool = False
 
     def __repr__(self):
         return f"{self.vin} (nick: {self.nickname})"
@@ -951,10 +956,20 @@ class Client:
                         supported.append(command)
                 vehicle.supported_commands = supported
             else:
-                _LOGGER.debug("No services listed for %s, keeping the last ones", vin)
+                _LOGGER.debug("No services listed for %s, keeping the last ones", _masked_vin(vin))
 
             try:
-                info = self.api.get_vehicle(vin)
+                # Changed only once the answer is in, not cleared before the
+                # request: the checks before an automatic wake-up run while a
+                # poll may be waiting for it, and must see the last poll's
+                # state rather than none at all
+                try:
+                    info = self.api.get_vehicle(vin)
+                except Exception:
+                    # A read that failed leaves nothing fresh behind
+                    vehicle.ev_info_fresh = False
+                    raise
+                vehicle.ev_info_fresh = _has_block(info, "evInfo")
                 previous = self._last_status.get(vin)
                 fresh_at = self._block_fresh_at.setdefault(vin, {})
 
@@ -997,7 +1012,7 @@ class Client:
                         self._remember_charge(vin, vehicle)
                     self._apply_written(vin, vehicle, info)
                 else:
-                    _LOGGER.debug("No status data for %s, keeping the last values", vin)
+                    _LOGGER.debug("No status data for %s, keeping the last values", _masked_vin(vin))
             except HTTPError as err:
                 status_code = (
                     err.response.status_code
@@ -1036,7 +1051,7 @@ class Client:
                     )
                     self._location_read[vin] = True
             except Exception as err:
-                _LOGGER.debug("Location not available for %s: %s", vin, err)
+                _LOGGER.debug("Location not available for %s: %s", _masked_vin(vin), err)
 
             try:
                 s = self.api.get_vehicle_status(vin)
@@ -1096,7 +1111,7 @@ class Client:
                     if getattr(vehicle, attr) is not None
                 }
             except Exception as err:
-                _LOGGER.debug("Remote status not available for %s: %s", vin, err)
+                _LOGGER.debug("Remote status not available for %s: %s", _masked_vin(vin), err)
                 reported = set()
                 not_available = set()
 
@@ -1881,7 +1896,7 @@ class Client:
         # The same change as a write with an unknown outcome goes out again:
         # that one may never have reached the vehicle
         if updated == current and updated == ChargeSchedule.from_api(reported[slot]):
-            _LOGGER.debug("Charge schedule %d of %s unchanged, not sent", slot + 1, vin)
+            _LOGGER.debug("Charge schedule %d of %s unchanged, not sent", slot + 1, _masked_vin(vin))
             return None
 
         schedules = [dict(x) for x in raw]

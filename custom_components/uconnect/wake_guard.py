@@ -38,7 +38,7 @@ from typing import Any
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.storage import Store
 
-from .const import DOMAIN
+from .const import DOMAIN, masked_vin
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -454,7 +454,7 @@ class WakeGuard:
             _LOGGER.warning(
                 "Dropping %d wake-ups of %s dated ahead, the clock was wrong",
                 len(returning),
-                vin,
+                masked_vin(vin),
             )
         records = entry.wakes + [w for w in entry.ahead if w not in returning]
         # Set aside rather than dropped: the clock may be the one that is
@@ -471,14 +471,14 @@ class WakeGuard:
                 "Ignoring %d wake-ups of %s dated more than a day ahead, "
                 "the clock was probably wrong",
                 len(ahead),
-                vin,
+                masked_vin(vin),
             )
         elif monotonic() - entry.ahead_since >= HISTORY_WINDOW.total_seconds():
             # The clock stayed behind them for a day, they were dated wrong
             _LOGGER.warning(
                 "Dropping %d wake-ups of %s dated more than a day ahead",
                 len(ahead),
-                vin,
+                masked_vin(vin),
             )
             ahead = []
             entry.ahead_since = entry.ahead_offset = entry.ahead_at = None

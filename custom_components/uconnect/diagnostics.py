@@ -29,6 +29,7 @@ TO_REDACT = {
     "preciseImageURL",
     "uid",
     "UID",
+    "userId",
     "email",
     "correlationId",
     "licensePlate",
